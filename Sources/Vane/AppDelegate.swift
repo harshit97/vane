@@ -111,6 +111,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         // Install minimal standard menu bar for Settings Cmd+C/V/W/Q shortcuts
         setupMainMenu()
 
+        // Ensure launch-at-login state matches saved config
+        syncLaunchAtLogin(enabled: configStore.config.launchAtLogin)
+
         // If user launched Vane directly with --settings flag (useful for testing), open Settings
         if CommandLine.arguments.contains("--settings") {
             showSettingsWindow()
@@ -147,15 +150,33 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func syncLaunchAtLogin(enabled: Bool) {
-        let service = SMAppService.mainApp
-        do {
-            if enabled && service.status != .enabled {
-                try service.register()
-            } else if !enabled && service.status == .enabled {
-                try service.unregister()
+        // Use a standard user LaunchAgent plist (reliable for both Developer-ID and ad-hoc signed builds)
+        let agentsDir = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/LaunchAgents", isDirectory: true)
+        let plistURL = agentsDir.appendingPathComponent("dev.harshit.vane.plist")
+
+        if enabled {
+            let appPath = Bundle.main.bundleURL.path.hasPrefix("/Applications/")
+                ? Bundle.main.bundleURL.path
+                : "/Applications/Vane.app"
+            let plist: [String: Any] = [
+                "Label": "dev.harshit.vane",
+                "ProgramArguments": ["/usr/bin/open", "-g", appPath],
+                "RunAtLoad": true,
+                "LimitLoadToSessionType": "Aqua"
+            ]
+            try? FileManager.default.createDirectory(at: agentsDir, withIntermediateDirectories: true)
+            if let data = try? PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0) {
+                try? data.write(to: plistURL, options: .atomic)
             }
-        } catch {
-            // Non-fatal in ad-hoc / non-Applications builds
+        } else {
+            try? FileManager.default.removeItem(at: plistURL)
+        }
+
+        // Also keep SMAppService in sync when available
+        let service = SMAppService.mainApp
+        if !enabled && service.status == .enabled {
+            try? service.unregister()
         }
     }
 
