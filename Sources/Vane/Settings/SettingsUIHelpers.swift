@@ -1,0 +1,455 @@
+import AppKit
+import Foundation
+import VaneCore
+
+// MARK: - Native Grouped Settings Card & Row Helpers
+
+@MainActor
+enum SettingsUI {
+    static func makeSectionHeader(_ title: String) -> NSTextField {
+        let label = NSTextField(labelWithString: title)
+        label.font = NSFont.systemFont(ofSize: 12.5, weight: .semibold)
+        label.textColor = .secondaryLabelColor
+        label.translatesAutoresizingMaskIntoConstraints = false
+        return label
+    }
+
+    static func makeCard(rows: [NSView]) -> NSView {
+        let card = NSView()
+        card.wantsLayer = true
+        card.layer?.cornerRadius = 10
+        card.layer?.backgroundColor = NSColor.controlBackgroundColor.withAlphaComponent(0.65).cgColor
+        card.layer?.borderWidth = 0.75
+        card.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.45).cgColor
+        card.translatesAutoresizingMaskIntoConstraints = false
+
+        let stack = NSStackView()
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 0
+        stack.translatesAutoresizingMaskIntoConstraints = false
+
+        for (idx, row) in rows.enumerated() {
+            stack.addArrangedSubview(row)
+            row.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+            if idx < rows.count - 1 {
+                let sep = NSBox()
+                sep.boxType = .separator
+                sep.translatesAutoresizingMaskIntoConstraints = false
+                stack.addArrangedSubview(sep)
+                NSLayoutConstraint.activate([
+                    sep.leadingAnchor.constraint(equalTo: stack.leadingAnchor, constant: 14),
+                    sep.trailingAnchor.constraint(equalTo: stack.trailingAnchor, constant: -14)
+                ])
+            }
+        }
+
+        card.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: card.topAnchor, constant: 2),
+            stack.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -2),
+            stack.leadingAnchor.constraint(equalTo: card.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: card.trailingAnchor)
+        ])
+        return card
+    }
+
+    static func makeRow(
+        title: String,
+        subtitle: String? = nil,
+        helpTooltip: String? = nil,
+        trailing: NSView
+    ) -> NSView {
+        let row = NSView()
+        row.translatesAutoresizingMaskIntoConstraints = false
+
+        let leftStack = NSStackView()
+        leftStack.orientation = .vertical
+        leftStack.alignment = .leading
+        leftStack.spacing = 2
+        leftStack.translatesAutoresizingMaskIntoConstraints = false
+
+        let titleLabel = NSTextField(labelWithString: title)
+        titleLabel.font = NSFont.systemFont(ofSize: 13, weight: .regular)
+        titleLabel.textColor = .labelColor
+        leftStack.addArrangedSubview(titleLabel)
+
+        if let subtitle, !subtitle.isEmpty {
+            let subLabel = NSTextField(wrappingLabelWithString: subtitle)
+            subLabel.font = NSFont.systemFont(ofSize: 11, weight: .regular)
+            subLabel.textColor = .secondaryLabelColor
+            subLabel.maximumNumberOfLines = 2
+            leftStack.addArrangedSubview(subLabel)
+        }
+
+        trailing.translatesAutoresizingMaskIntoConstraints = false
+        trailing.setContentHuggingPriority(.required, for: .horizontal)
+        trailing.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        row.addSubview(leftStack)
+        row.addSubview(trailing)
+
+        var constraints: [NSLayoutConstraint] = [
+            leftStack.leadingAnchor.constraint(equalTo: row.leadingAnchor, constant: 14),
+            leftStack.topAnchor.constraint(equalTo: row.topAnchor, constant: 10),
+            leftStack.bottomAnchor.constraint(equalTo: row.bottomAnchor, constant: -10),
+
+            trailing.trailingAnchor.constraint(equalTo: row.trailingAnchor, constant: -14),
+            trailing.centerYAnchor.constraint(equalTo: row.centerYAnchor)
+        ]
+
+        if let helpTooltip, !helpTooltip.isEmpty {
+            let helpIcon = NSImageView()
+            helpIcon.image = NSImage(systemSymbolName: "questionmark.circle", accessibilityDescription: "Help")
+            helpIcon.contentTintColor = .tertiaryLabelColor
+            helpIcon.toolTip = helpTooltip
+            helpIcon.translatesAutoresizingMaskIntoConstraints = false
+            row.addSubview(helpIcon)
+            constraints.append(contentsOf: [
+                helpIcon.widthAnchor.constraint(equalToConstant: 15),
+                helpIcon.heightAnchor.constraint(equalToConstant: 15),
+                helpIcon.trailingAnchor.constraint(equalTo: trailing.leadingAnchor, constant: -8),
+                helpIcon.centerYAnchor.constraint(equalTo: row.centerYAnchor),
+                leftStack.trailingAnchor.constraint(lessThanOrEqualTo: helpIcon.leadingAnchor, constant: -10)
+            ])
+        } else {
+            constraints.append(leftStack.trailingAnchor.constraint(lessThanOrEqualTo: trailing.leadingAnchor, constant: -12))
+        }
+
+        NSLayoutConstraint.activate(constraints)
+        return row
+    }
+
+    static func populateDestinationPopUp(
+        _ popup: NSPopUpButton,
+        browserService: BrowserService,
+        selected: Destination,
+        includePrompt: Bool = true,
+        includeCopyURL: Bool = false,
+        includeDefaultPlaceholder: String? = nil,
+        extraAppDestination: (name: String, bundleID: String)? = nil
+    ) {
+        popup.removeAllItems()
+        let menu = NSMenu()
+
+        func addItem(title: String, dest: Destination?, image: NSImage?) {
+            let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+            item.representedObject = dest.map { DestinationBox($0) }
+            item.image = image
+            menu.addItem(item)
+        }
+
+        if let placeholder = includeDefaultPlaceholder {
+            addItem(
+                title: placeholder,
+                dest: nil,
+                image: NSImage(systemSymbolName: "list.bullet", accessibilityDescription: nil)
+            )
+            menu.addItem(.separator())
+        }
+
+        if let extra = extraAppDestination {
+            let appDest = Destination.app(bundleID: extra.bundleID)
+            addItem(
+                title: "\(extra.name) (Desktop App)",
+                dest: appDest,
+                image: browserService.icon(for: appDest, size: 16, showProfileBadge: false)
+            )
+            menu.addItem(.separator())
+        }
+
+        if includePrompt {
+            addItem(
+                title: "Prompt",
+                dest: .prompt,
+                image: NSImage(systemSymbolName: "list.bullet", accessibilityDescription: nil)
+            )
+            menu.addItem(.separator())
+        }
+
+        // Standard browsers & profiles
+        let regularItems = browserService.catalog.filter { !$0.isPrivate }
+        for item in regularItems {
+            addItem(
+                title: item.displayName,
+                dest: item.destination,
+                image: browserService.icon(for: item.destination, size: 16, showProfileBadge: true)
+            )
+        }
+
+        // Private browsing section
+        let privateItems = browserService.catalog.filter { $0.isPrivate }
+        if !privateItems.isEmpty {
+            menu.addItem(.separator())
+            let privHeader = NSMenuItem(title: "Private Browsing", action: nil, keyEquivalent: "")
+            privHeader.isEnabled = false
+            menu.addItem(privHeader)
+            for item in privateItems {
+                addItem(
+                    title: item.displayName,
+                    dest: item.destination,
+                    image: browserService.icon(for: item.destination, size: 16, showProfileBadge: false)
+                )
+            }
+        }
+
+        if includeCopyURL {
+            menu.addItem(.separator())
+            addItem(
+                title: "Copy URL",
+                dest: .copyURL,
+                image: NSImage(systemSymbolName: "doc.on.doc", accessibilityDescription: nil)
+            )
+        }
+
+        popup.menu = menu
+
+        // Select matching item
+        if includeDefaultPlaceholder != nil && extraAppDestination == nil {
+            // Caller can override selection explicitly
+        }
+        if let idx = menu.items.firstIndex(where: { ($0.representedObject as? DestinationBox)?.destination == selected }) {
+            popup.selectItem(at: idx)
+        } else if includeDefaultPlaceholder != nil {
+            popup.selectItem(at: 0)
+        } else if popup.numberOfItems > 0 {
+            popup.selectItem(at: 0)
+        }
+    }
+}
+
+// MARK: - Global Hotkey Recorder Button
+
+@MainActor
+final class ShortcutRecorderButton: NSButton {
+    private var isRecording = false
+    private var monitor: Any?
+    var spec: HotkeySpec? {
+        didSet { updateTitle() }
+    }
+    var onChange: ((HotkeySpec?) -> Void)?
+
+    init(spec: HotkeySpec?) {
+        self.spec = spec
+        super.init(frame: .zero)
+        bezelStyle = .rounded
+        controlSize = .small
+        target = self
+        action = #selector(toggleRecord)
+        translatesAutoresizingMaskIntoConstraints = false
+        widthAnchor.constraint(greaterThanOrEqualToConstant: 120).isActive = true
+        updateTitle()
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    deinit {
+        if let m = monitor {
+            NSEvent.removeMonitor(m)
+        }
+    }
+
+    private func updateTitle() {
+        if isRecording {
+            title = "Type Shortcut… (Esc)"
+        } else if let spec {
+            title = "\(spec.displayString)  ✕"
+        } else {
+            title = "Record Shortcut"
+        }
+    }
+
+    @objc private func toggleRecord() {
+        if isRecording {
+            stopRecording()
+            return
+        }
+        // If already set and user holds Option or clicks again, allow clear via Backspace/Esc or re-record
+        isRecording = true
+        updateTitle()
+        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self else { return event }
+            if event.keyCode == 53 { // Escape cancels
+                self.stopRecording()
+                return nil
+            }
+            if event.keyCode == 51 || event.keyCode == 117 { // Delete clears
+                self.spec = nil
+                self.onChange?(nil)
+                self.stopRecording()
+                return nil
+            }
+            let flags = event.modifierFlags.intersection([.command, .option, .control, .shift])
+            guard !flags.isEmpty else {
+                NSSound.beep()
+                return nil
+            }
+            let carbonMods = GlobalHotkeyManager.carbonModifiers(from: flags)
+            let display = GlobalHotkeyManager.displayString(
+                keyCode: UInt32(event.keyCode),
+                modifiers: flags,
+                characters: event.charactersIgnoringModifiers
+            )
+            let newSpec = HotkeySpec(keyCode: UInt32(event.keyCode), carbonModifiers: carbonMods, displayString: display)
+            self.spec = newSpec
+            self.onChange?(newSpec)
+            self.stopRecording()
+            return nil
+        }
+    }
+
+    private func stopRecording() {
+        isRecording = false
+        if let m = monitor {
+            NSEvent.removeMonitor(m)
+            monitor = nil
+        }
+        updateTitle()
+    }
+}
+
+// MARK: - JavaScript URL Transform Editor Sheet
+
+@MainActor
+final class ScriptEditorSheetController: NSWindowController {
+    private let ruleEngine: RuleEngine
+    private var scriptTextView = NSTextView()
+    private let sampleURLField = NSTextField(string: "https://example.com/path?utm_source=test")
+    private let outputLabel = NSTextField(wrappingLabelWithString: "")
+    private let onSave: (String) -> Void
+
+    init(title: String, initialScript: String, sampleURL: String, ruleEngine: RuleEngine, onSave: @escaping (String) -> Void) {
+        self.ruleEngine = ruleEngine
+        self.onSave = onSave
+
+        let win = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 540, height: 390),
+            styleMask: [.titled, .closable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        win.title = title
+        super.init(window: win)
+
+        if !sampleURL.isEmpty {
+            sampleURLField.stringValue = sampleURL
+        }
+        buildUI(initialScript: initialScript)
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    private func buildUI(initialScript: String) {
+        guard let content = window?.contentView else { return }
+
+        let hint = NSTextField(wrappingLabelWithString: "Modify $.url (WHATWG URL object) or assign $.url = new URL('...'). $.sourceApp holds the sender bundle ID.")
+        hint.font = NSFont.systemFont(ofSize: 11.5)
+        hint.textColor = .secondaryLabelColor
+        hint.translatesAutoresizingMaskIntoConstraints = false
+
+        scriptTextView.isEditable = true
+        scriptTextView.isAutomaticQuoteSubstitutionEnabled = false
+        scriptTextView.isAutomaticDashSubstitutionEnabled = false
+        scriptTextView.font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
+        scriptTextView.string = initialScript.isEmpty
+            ? "// Example:\n// $.url.hostname = 'xcancel.com';\n"
+            : initialScript
+
+        let scroll = NSScrollView()
+        scroll.documentView = scriptTextView
+        scroll.hasVerticalScroller = true
+        scroll.borderType = .bezelBorder
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+
+        let testRow = NSStackView()
+        testRow.orientation = .horizontal
+        testRow.spacing = 8
+        testRow.translatesAutoresizingMaskIntoConstraints = false
+
+        sampleURLField.placeholderString = "Sample URL to test"
+        let runBtn = NSButton(title: "Run", target: self, action: #selector(runTest))
+        runBtn.bezelStyle = .rounded
+        testRow.addArrangedSubview(sampleURLField)
+        testRow.addArrangedSubview(runBtn)
+
+        outputLabel.font = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
+        outputLabel.textColor = .secondaryLabelColor
+        outputLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        let btnRow = NSStackView()
+        btnRow.orientation = .horizontal
+        btnRow.spacing = 8
+        btnRow.translatesAutoresizingMaskIntoConstraints = false
+        let cancelBtn = NSButton(title: "Cancel", target: self, action: #selector(cancelClicked))
+        cancelBtn.keyEquivalent = "\u{1b}"
+        let saveBtn = NSButton(title: "Save", target: self, action: #selector(saveClicked))
+        saveBtn.keyEquivalent = "\r"
+        saveBtn.bezelStyle = .rounded
+        btnRow.addArrangedSubview(NSView())
+        btnRow.addArrangedSubview(cancelBtn)
+        btnRow.addArrangedSubview(saveBtn)
+
+        content.addSubview(hint)
+        content.addSubview(scroll)
+        content.addSubview(testRow)
+        content.addSubview(outputLabel)
+        content.addSubview(btnRow)
+
+        NSLayoutConstraint.activate([
+            hint.topAnchor.constraint(equalTo: content.topAnchor, constant: 14),
+            hint.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 16),
+            hint.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -16),
+
+            scroll.topAnchor.constraint(equalTo: hint.bottomAnchor, constant: 10),
+            scroll.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 16),
+            scroll.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -16),
+            scroll.bottomAnchor.constraint(equalTo: testRow.topAnchor, constant: -10),
+
+            testRow.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 16),
+            testRow.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -16),
+            testRow.bottomAnchor.constraint(equalTo: outputLabel.topAnchor, constant: -6),
+
+            outputLabel.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 16),
+            outputLabel.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -16),
+            outputLabel.bottomAnchor.constraint(equalTo: btnRow.topAnchor, constant: -12),
+            outputLabel.heightAnchor.constraint(greaterThanOrEqualToConstant: 24),
+
+            btnRow.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 16),
+            btnRow.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -16),
+            btnRow.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -14)
+        ])
+    }
+
+    @objc private func runTest() {
+        guard let url = URL(string: sampleURLField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+            outputLabel.textColor = .systemRed
+            outputLabel.stringValue = "Invalid sample URL"
+            return
+        }
+        let result = ruleEngine.transformer.transform(url: url, script: scriptTextView.string)
+        if let err = result.errorMessage {
+            outputLabel.textColor = .systemRed
+            outputLabel.stringValue = "Error: \(err)"
+        } else {
+            outputLabel.textColor = result.changed ? .systemGreen : .secondaryLabelColor
+            outputLabel.stringValue = (result.changed ? "Output: " : "Unchanged: ") + result.url.absoluteString
+        }
+    }
+
+    @objc private func cancelClicked() {
+        if let parent = window?.sheetParent, let win = window {
+            parent.endSheet(win, returnCode: .cancel)
+        } else {
+            close()
+        }
+    }
+
+    @objc private func saveClicked() {
+        onSave(scriptTextView.string)
+        if let parent = window?.sheetParent, let win = window {
+            parent.endSheet(win, returnCode: .OK)
+        } else {
+            close()
+        }
+    }
+}

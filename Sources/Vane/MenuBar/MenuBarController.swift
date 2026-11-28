@@ -1,0 +1,235 @@
+import AppKit
+import Foundation
+import VaneCore
+
+@MainActor
+public final class MenuBarController: NSObject, NSMenuDelegate {
+    private var statusItem: NSStatusItem?
+    private let menu = NSMenu()
+    private let configStore: ConfigStore
+    private let browserService: BrowserService
+    private var temporaryRevealTask: Task<Void, Never>?
+
+    public var isRulesPaused: Bool = false
+
+    public var onSelectPrimary: ((Destination) -> Void)?
+    public var onDirectLaunchBrowser: ((Destination) -> Void)?
+    public var onOpenClipboardPrimary: (() -> Void)?
+    public var onOpenClipboardPrompt: (() -> Void)?
+    public var onOpenSettings: (() -> Void)?
+    public var onOpenHistory: (() -> Void)?
+    public var onOpenLog: (() -> Void)?
+    public var onPreviewPrompt: (() -> Void)?
+    public var onTogglePause: (() -> Void)?
+
+    public init(configStore: ConfigStore, browserService: BrowserService) {
+        self.configStore = configStore
+        self.browserService = browserService
+        super.init()
+        menu.delegate = self
+        applyVisibility()
+    }
+
+    public func applyVisibility() {
+        let cfg = configStore.config
+        if cfg.showMenuBarIcon {
+            ensureStatusItem(style: cfg.menuBarIconStyle)
+        } else {
+            removeStatusItem()
+        }
+    }
+
+    /// Reveals a hidden menu bar icon for 5 seconds when user re-launches Vane.app.
+    public func temporarilyReveal() {
+        let cfg = configStore.config
+        ensureStatusItem(style: cfg.menuBarIconStyle)
+        temporaryRevealTask?.cancel()
+        if !cfg.showMenuBarIcon {
+            temporaryRevealTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 5_000_000_000)
+                guard let self, !Task.isCancelled else { return }
+                if !self.configStore.config.showMenuBarIcon {
+                    self.removeStatusItem()
+                }
+            }
+        }
+    }
+
+    public func popUpMenu() {
+        if statusItem == nil {
+            temporarilyReveal()
+        }
+        statusItem?.button?.performClick(nil)
+    }
+
+    private func ensureStatusItem(style: MenuBarIconStyle) {
+        let item: NSStatusItem
+        if let existing = statusItem {
+            item = existing
+        } else {
+            item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+            item.menu = menu
+            statusItem = item
+        }
+        if let btn = item.button {
+            let symbol = NSImage(systemSymbolName: style.sfSymbolName, accessibilityDescription: "Vane")
+            symbol?.isTemplate = true
+            btn.image = symbol
+            btn.toolTip = "Vane"
+        }
+    }
+
+    private func removeStatusItem() {
+        if let item = statusItem {
+            NSStatusBar.system.removeStatusItem(item)
+            statusItem = nil
+        }
+    }
+
+    // MARK: - NSMenuDelegate (Lazy Rebuild)
+
+    public func menuNeedsUpdate(_ menu: NSMenu) {
+        menu.removeAllItems()
+        let cfg = configStore.config
+
+        // Default browser status banner if not set
+        if !browserService.isDefaultBrowser() {
+            let warn = NSMenuItem(title: "Set Vane as Default Browser…", action: #selector(setAsDefaultClicked), keyEquivalent: "")
+            warn.image = NSImage(systemSymbolName: "exclamationmark.triangle", accessibilityDescription: nil)
+            warn.target = self
+            menu.addItem(warn)
+            menu.addItem(.separator())
+        }
+
+        // Primary Browser section
+        let header = NSMenuItem(title: "Primary Browser", action: nil, keyEquivalent: "")
+        header.isEnabled = false
+        menu.addItem(header)
+
+        // Prompt option
+        let promptItem = NSMenuItem(title: "Prompt", action: #selector(selectPrimaryItem(_:)), keyEquivalent: "")
+        promptItem.image = NSImage(systemSymbolName: "list.bullet", accessibilityDescription: nil)
+        promptItem.state = cfg.primaryDestination == .prompt ? .on : .off
+        promptItem.target = self
+        promptItem.representedObject = DestinationBox(.prompt)
+        menu.addItem(promptItem)
+
+        // Visible browsers/profiles/private destinations (+ Option-click alternate to launch directly)
+        let targets = browserService.visibleTargets(config: cfg)
+        for (idx, pair) in targets.enumerated() {
+            let name = pair.entry.customName?.isEmpty == false ? pair.entry.customName! : pair.item.displayName
+            let icon = browserService.icon(for: pair.item.destination, size: 16, showProfileBadge: cfg.prompt.showProfileBadge)
+
+            let selectItem = NSMenuItem(title: name, action: #selector(selectPrimaryItem(_:)), keyEquivalent: "")
+            selectItem.image = icon
+            selectItem.state = cfg.primaryDestination == pair.item.destination ? .on : .off
+            selectItem.target = self
+            selectItem.representedObject = DestinationBox(pair.item.destination)
+            menu.addItem(selectItem)
+
+            // Alternate item when Option is held: launch browser directly (Option+1..9)
+            let keyEq = idx < 9 ? "\(idx + 1)" : ""
+            let launchItem = NSMenuItem(title: "Launch \(name)", action: #selector(launchBrowserItem(_:)), keyEquivalent: keyEq)
+            launchItem.keyEquivalentModifierMask = [.option]
+            launchItem.isAlternate = true
+            launchItem.image = icon
+            launchItem.target = self
+            launchItem.representedObject = DestinationBox(pair.item.destination)
+            menu.addItem(launchItem)
+        }
+
+        menu.addItem(.separator())
+
+        // Clipboard actions
+        let clipItem = NSMenuItem(title: "Open URL from Clipboard", action: #selector(openClipboardPrimaryClicked), keyEquivalent: "")
+        clipItem.target = self
+        menu.addItem(clipItem)
+
+        let clipPromptItem = NSMenuItem(title: "Open URL from Clipboard with Prompt", action: #selector(openClipboardPromptClicked), keyEquivalent: "")
+        clipPromptItem.isAlternate = true
+        clipPromptItem.keyEquivalentModifierMask = [.option]
+        clipPromptItem.target = self
+        menu.addItem(clipPromptItem)
+
+        // History (when enabled)
+        if cfg.advanced.storeHistory {
+            let histItem = NSMenuItem(title: "History", action: #selector(openHistoryClicked), keyEquivalent: "")
+            histItem.target = self
+            menu.addItem(histItem)
+        }
+
+        // More submenu
+        let moreSub = NSMenu()
+        let logItem = NSMenuItem(title: "Routing Log…", action: #selector(openLogClicked), keyEquivalent: "")
+        logItem.target = self
+        moreSub.addItem(logItem)
+
+        let previewItem = NSMenuItem(title: "Preview Prompt", action: #selector(previewPromptClicked), keyEquivalent: "")
+        previewItem.target = self
+        moreSub.addItem(previewItem)
+
+        let pauseItem = NSMenuItem(title: isRulesPaused ? "Resume Rules" : "Pause Rules", action: #selector(togglePauseClicked), keyEquivalent: "")
+        pauseItem.target = self
+        moreSub.addItem(pauseItem)
+
+        let moreItem = NSMenuItem(title: "More", action: nil, keyEquivalent: "")
+        moreItem.submenu = moreSub
+        menu.addItem(moreItem)
+
+        menu.addItem(.separator())
+
+        let settingsItem = NSMenuItem(title: "Settings…", action: #selector(openSettingsClicked), keyEquivalent: ",")
+        settingsItem.target = self
+        menu.addItem(settingsItem)
+
+        let quitItem = NSMenuItem(title: "Quit Vane", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        menu.addItem(quitItem)
+    }
+
+    @objc private func setAsDefaultClicked() {
+        browserService.requestSetAsDefaultBrowser { _ in }
+    }
+
+    @objc private func selectPrimaryItem(_ sender: NSMenuItem) {
+        guard let box = sender.representedObject as? DestinationBox else { return }
+        onSelectPrimary?(box.destination)
+    }
+
+    @objc private func launchBrowserItem(_ sender: NSMenuItem) {
+        guard let box = sender.representedObject as? DestinationBox else { return }
+        onDirectLaunchBrowser?(box.destination)
+    }
+
+    @objc private func openClipboardPrimaryClicked() {
+        onOpenClipboardPrimary?()
+    }
+
+    @objc private func openClipboardPromptClicked() {
+        onOpenClipboardPrompt?()
+    }
+
+    @objc private func openHistoryClicked() {
+        onOpenHistory?()
+    }
+
+    @objc private func openLogClicked() {
+        onOpenLog?()
+    }
+
+    @objc private func previewPromptClicked() {
+        onPreviewPrompt?()
+    }
+
+    @objc private func togglePauseClicked() {
+        onTogglePause?()
+    }
+
+    @objc private func openSettingsClicked() {
+        onOpenSettings?()
+    }
+}
+
+public final class DestinationBox: NSObject {
+    public let destination: Destination
+    public init(_ destination: Destination) { self.destination = destination }
+}

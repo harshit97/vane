@@ -1,0 +1,293 @@
+import Foundation
+
+public struct BuiltInAppDefinition: Identifiable, Hashable, Sendable {
+    public let id: String
+    public let name: String
+    public let candidateBundleIDs: [String]
+    public let matchDomains: [String]
+    public let excludedPathPrefixes: [String]
+    public let requiredPathPrefixes: [String]
+    public let prefersChromiumBrowser: Bool
+
+    public init(
+        id: String,
+        name: String,
+        candidateBundleIDs: [String],
+        matchDomains: [String],
+        excludedPathPrefixes: [String] = [],
+        requiredPathPrefixes: [String] = [],
+        prefersChromiumBrowser: Bool = false
+    ) {
+        self.id = id
+        self.name = name
+        self.candidateBundleIDs = candidateBundleIDs
+        self.matchDomains = matchDomains
+        self.excludedPathPrefixes = excludedPathPrefixes
+        self.requiredPathPrefixes = requiredPathPrefixes
+        self.prefersChromiumBrowser = prefersChromiumBrowser
+    }
+
+    public func matches(url: URL) -> Bool {
+        guard let host = url.host?.lowercased() else { return false }
+        let normalizedHost = host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
+        let hostMatched = matchDomains.contains { domain in
+            normalizedHost == domain || normalizedHost.hasSuffix("." + domain)
+        }
+        guard hostMatched else { return false }
+
+        let path = url.path.lowercased()
+        if !requiredPathPrefixes.isEmpty {
+            let hasRequired = requiredPathPrefixes.contains { path.hasPrefix($0) }
+            if !hasRequired { return false }
+        }
+        for excluded in excludedPathPrefixes {
+            if path.hasPrefix(excluded) { return false }
+        }
+        return true
+    }
+}
+
+public enum BuiltInAppsRegistry {
+    /// All 29 built-in web-to-desktop services matching full macOS browser-picker parity.
+    public static let all: [BuiltInAppDefinition] = [
+        BuiltInAppDefinition(
+            id: "airtable",
+            name: "Airtable",
+            candidateBundleIDs: ["com.airtable.airtable"],
+            matchDomains: ["airtable.com"]
+        ),
+        BuiltInAppDefinition(
+            id: "amazon-chime",
+            name: "Amazon Chime",
+            candidateBundleIDs: ["com.amazon.Amazon-Chime"],
+            matchDomains: ["chime.aws"]
+        ),
+        BuiltInAppDefinition(
+            id: "app-store",
+            name: "App Store",
+            candidateBundleIDs: ["com.apple.AppStore"],
+            matchDomains: ["apps.apple.com", "itunes.apple.com"]
+        ),
+        BuiltInAppDefinition(
+            id: "apple-music",
+            name: "Apple Music",
+            candidateBundleIDs: ["com.apple.Music"],
+            matchDomains: ["music.apple.com"]
+        ),
+        BuiltInAppDefinition(
+            id: "around",
+            name: "Around",
+            candidateBundleIDs: ["co.teamport.around"],
+            matchDomains: ["meet.around.co", "around.co"]
+        ),
+        BuiltInAppDefinition(
+            id: "asana",
+            name: "Asana",
+            candidateBundleIDs: ["com.electron.asana"],
+            matchDomains: ["app.asana.com"]
+        ),
+        BuiltInAppDefinition(
+            id: "claude",
+            name: "Claude",
+            candidateBundleIDs: ["com.anthropic.claudefordesktop"],
+            matchDomains: ["claude.ai"],
+            excludedPathPrefixes: ["/login", "/oauth", "/settings/billing"]
+        ),
+        BuiltInAppDefinition(
+            id: "clickup",
+            name: "ClickUp",
+            candidateBundleIDs: ["com.clickup.desktop-app"],
+            matchDomains: ["app.clickup.com"]
+        ),
+        BuiltInAppDefinition(
+            id: "discord",
+            name: "Discord",
+            candidateBundleIDs: ["com.hnc.Discord", "com.hnc.DiscordPTB", "com.hnc.DiscordCanary"],
+            matchDomains: ["discord.com", "discord.gg", "discordapp.com"],
+            excludedPathPrefixes: ["/login", "/register", "/oauth2", "/developers"]
+        ),
+        BuiltInAppDefinition(
+            id: "figma",
+            name: "Figma",
+            candidateBundleIDs: ["com.figma.Desktop", "com.figma.DesktopBeta"],
+            matchDomains: ["figma.com"],
+            excludedPathPrefixes: ["/login", "/signup", "/oauth", "/pricing", "/community"],
+            requiredPathPrefixes: ["/file/", "/design/", "/proto/", "/board/", "/slides/", "/deck/", "/make/"]
+        ),
+        BuiltInAppDefinition(
+            id: "front",
+            name: "Front",
+            candidateBundleIDs: ["com.frontapp.Front"],
+            matchDomains: ["app.frontapp.com"]
+        ),
+        BuiltInAppDefinition(
+            id: "google-meet",
+            name: "Google Meet",
+            candidateBundleIDs: [],
+            matchDomains: ["meet.google.com"],
+            prefersChromiumBrowser: true
+        ),
+        BuiltInAppDefinition(
+            id: "jitsi-meet",
+            name: "Jitsi Meet",
+            candidateBundleIDs: ["org.jitsi.jitsi-meet"],
+            matchDomains: ["meet.jit.si"]
+        ),
+        BuiltInAppDefinition(
+            id: "linear",
+            name: "Linear",
+            candidateBundleIDs: ["com.linear"],
+            matchDomains: ["linear.app"],
+            excludedPathPrefixes: ["/login", "/signup", "/docs", "/changelog", "/pricing"]
+        ),
+        BuiltInAppDefinition(
+            id: "mastodon",
+            name: "Mastodon",
+            candidateBundleIDs: ["com.tapbots.Ivory", "app.icecubes.IceCubesApp", "org.joinmastodon.app"],
+            matchDomains: ["mastodon.social", "mastodon.online", "hachyderm.io", "infosec.exchange"]
+        ),
+        BuiltInAppDefinition(
+            id: "microsoft-teams",
+            name: "Microsoft Teams",
+            candidateBundleIDs: ["com.microsoft.teams2", "com.microsoft.teams"],
+            matchDomains: ["teams.microsoft.com", "teams.live.com"]
+        ),
+        BuiltInAppDefinition(
+            id: "miro",
+            name: "Miro",
+            candidateBundleIDs: ["com.electron.realtimeboard"],
+            matchDomains: ["miro.com"],
+            requiredPathPrefixes: ["/app/board/"]
+        ),
+        BuiltInAppDefinition(
+            id: "notion",
+            name: "Notion",
+            candidateBundleIDs: ["notion.id"],
+            matchDomains: ["notion.so", "notion.site"],
+            excludedPathPrefixes: ["/login", "/signup", "/pricing", "/product"]
+        ),
+        BuiltInAppDefinition(
+            id: "pop",
+            name: "Pop",
+            candidateBundleIDs: ["com.pop.pop.app"],
+            matchDomains: ["pop.com"]
+        ),
+        BuiltInAppDefinition(
+            id: "reddit",
+            name: "Reddit",
+            candidateBundleIDs: [],
+            matchDomains: ["reddit.com", "old.reddit.com", "redd.it"]
+        ),
+        BuiltInAppDefinition(
+            id: "slite",
+            name: "Slite",
+            candidateBundleIDs: ["com.slite.desktop"],
+            matchDomains: ["slite.com"]
+        ),
+        BuiltInAppDefinition(
+            id: "spotify",
+            name: "Spotify",
+            candidateBundleIDs: ["com.spotify.client"],
+            matchDomains: ["open.spotify.com", "play.spotify.com"]
+        ),
+        BuiltInAppDefinition(
+            id: "tidal",
+            name: "TIDAL",
+            candidateBundleIDs: ["com.tidal.desktop"],
+            matchDomains: ["listen.tidal.com", "tidal.com"]
+        ),
+        BuiltInAppDefinition(
+            id: "telegram",
+            name: "Telegram",
+            candidateBundleIDs: ["ru.keepcoder.Telegram", "org.telegram.desktop"],
+            matchDomains: ["t.me", "telegram.me", "web.telegram.org"]
+        ),
+        BuiltInAppDefinition(
+            id: "trello",
+            name: "Trello",
+            candidateBundleIDs: ["com.atlassian.trello"],
+            matchDomains: ["trello.com"],
+            requiredPathPrefixes: ["/b/", "/c/"]
+        ),
+        BuiltInAppDefinition(
+            id: "x-twitter",
+            name: "X (Twitter)",
+            candidateBundleIDs: ["maccatalyst.com.atebits.Tweetie2"],
+            matchDomains: ["x.com", "twitter.com"]
+        ),
+        BuiltInAppDefinition(
+            id: "youtube",
+            name: "YouTube",
+            candidateBundleIDs: [],
+            matchDomains: ["youtube.com", "youtu.be", "m.youtube.com"]
+        ),
+        BuiltInAppDefinition(
+            id: "zeplin",
+            name: "Zeplin",
+            candidateBundleIDs: ["io.zeplin.osx"],
+            matchDomains: ["app.zeplin.io", "zpl.io"]
+        ),
+        BuiltInAppDefinition(
+            id: "zoom",
+            name: "Zoom",
+            candidateBundleIDs: ["us.zoom.xos"],
+            matchDomains: ["zoom.us", "zoomgov.com"],
+            requiredPathPrefixes: ["/j/", "/s/", "/my/", "/w/"]
+        )
+    ]
+
+    public static func definition(for id: String) -> BuiltInAppDefinition? {
+        all.first { $0.id == id }
+    }
+
+    /// Rewrites certain web URLs to their native desktop URL scheme when opening directly in that app.
+    public static func rewriteURLForNativeApp(_ url: URL, appID: String) -> URL {
+        switch appID {
+        case "figma":
+            if var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) {
+                comps.scheme = "figma"
+                return comps.url ?? url
+            }
+        case "linear":
+            if var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) {
+                comps.scheme = "linear"
+                return comps.url ?? url
+            }
+        case "notion":
+            if var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) {
+                comps.scheme = "notion"
+                return comps.url ?? url
+            }
+        case "microsoft-teams":
+            if var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) {
+                comps.scheme = "msteams"
+                return comps.url ?? url
+            }
+        case "zoom":
+            // https://us02web.zoom.us/j/123456789?pwd=abc -> zoommtg://zoom.us/join?confno=123456789&pwd=abc
+            let parts = url.pathComponents
+            if let jIdx = parts.firstIndex(of: "j"), jIdx + 1 < parts.count {
+                let confno = parts[jIdx + 1]
+                var query = "action=join&confno=\(confno)"
+                if let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
+                   let pwd = comps.queryItems?.first(where: { $0.name == "pwd" })?.value {
+                    query += "&pwd=\(pwd)"
+                }
+                if let host = url.host, let zoomURL = URL(string: "zoommtg://\(host)/join?\(query)") {
+                    return zoomURL
+                }
+            }
+        case "spotify":
+            // https://open.spotify.com/track/XYZ -> spotify:track:XYZ
+            let parts = url.pathComponents.filter { $0 != "/" }
+            if parts.count >= 2, ["track", "album", "artist", "playlist", "episode", "show"].contains(parts[0]) {
+                if let spURL = URL(string: "spotify:\(parts[0]):\(parts[1])") {
+                    return spURL
+                }
+            }
+        default:
+            break
+        }
+        return url
+    }
+}
