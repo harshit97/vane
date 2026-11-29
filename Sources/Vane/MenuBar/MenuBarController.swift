@@ -72,11 +72,33 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
             statusItem = item
         }
         if let btn = item.button {
-            let symbol = NSImage(systemSymbolName: style.sfSymbolName, accessibilityDescription: "Vane")
-            symbol?.isTemplate = true
-            btn.image = symbol
+            btn.image = Self.makeMenuBarIcon(style: style)
             btn.toolTip = "Vane"
         }
+    }
+
+    /// Renders a crisp monochrome template icon for the menu bar.
+    public static func makeMenuBarIcon(style: MenuBarIconStyle) -> NSImage {
+        if style == .arrow {
+            let size = NSSize(width: 15, height: 15)
+            let img = NSImage(size: size, flipped: false) { rect in
+                let path = NSBezierPath()
+                path.move(to: NSPoint(x: rect.width * 0.88, y: rect.height * 0.88))
+                path.line(to: NSPoint(x: rect.width * 0.10, y: rect.height * 0.54))
+                path.line(to: NSPoint(x: rect.width * 0.49, y: rect.height * 0.49))
+                path.line(to: NSPoint(x: rect.width * 0.54, y: rect.height * 0.10))
+                path.close()
+                NSColor.black.setFill()
+                path.fill()
+                return true
+            }
+            img.isTemplate = true
+            return img
+        }
+        let symbol = NSImage(systemSymbolName: style.sfSymbolName, accessibilityDescription: "Vane")
+            ?? NSImage(size: NSSize(width: 15, height: 15))
+        symbol.isTemplate = true
+        return symbol
     }
 
     private func removeStatusItem() {

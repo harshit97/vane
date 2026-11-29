@@ -3,7 +3,7 @@ BUNDLE := dist/$(APP_NAME).app
 RELEASE_BIN := .build/release/$(APP_NAME)
 CLI_BIN := .build/release/vane-cli
 
-.PHONY: all test build release bundle install clean bench
+.PHONY: all test build icon release bundle install clean bench
 
 all: test release
 
@@ -13,6 +13,9 @@ test:
 build:
 	swift build
 
+icon:
+	swift scripts/generate_icon.swift Resources/AppIcon.icns
+
 release:
 	swift build -c release
 	rm -rf $(BUNDLE)
@@ -20,6 +23,7 @@ release:
 	cp $(RELEASE_BIN) $(BUNDLE)/Contents/MacOS/$(APP_NAME)
 	cp $(CLI_BIN) $(BUNDLE)/Contents/MacOS/vane-cli
 	cp Resources/Info.plist $(BUNDLE)/Contents/Info.plist
+	cp Resources/AppIcon.icns $(BUNDLE)/Contents/Resources/AppIcon.icns
 	strip -x $(BUNDLE)/Contents/MacOS/$(APP_NAME)
 	strip -x $(BUNDLE)/Contents/MacOS/vane-cli
 	codesign --force --deep --sign - $(BUNDLE)

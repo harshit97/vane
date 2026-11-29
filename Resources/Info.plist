@@ -8,6 +8,8 @@
     <string>Vane</string>
     <key>CFBundleExecutable</key>
     <string>Vane</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
     <string>dev.harshit.vane</string>
     <key>CFBundleInfoDictionaryVersion</key>

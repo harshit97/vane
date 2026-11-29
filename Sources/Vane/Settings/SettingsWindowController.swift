@@ -216,7 +216,7 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
         let iconPopup = NSPopUpButton()
         for style in MenuBarIconStyle.allCases {
             iconPopup.addItem(withTitle: style.displayName)
-            iconPopup.lastItem?.image = NSImage(systemSymbolName: style.sfSymbolName, accessibilityDescription: nil)
+            iconPopup.lastItem?.image = MenuBarController.makeMenuBarIcon(style: style)
         }
         if let idx = MenuBarIconStyle.allCases.firstIndex(of: cfg.menuBarIconStyle) {
             iconPopup.selectItem(at: idx)

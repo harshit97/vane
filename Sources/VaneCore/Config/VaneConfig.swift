@@ -197,29 +197,29 @@ public enum PromptIconSize: String, Codable, CaseIterable, Sendable {
 }
 
 public enum MenuBarIconStyle: String, Codable, CaseIterable, Sendable {
-    case compass
     case arrow
-    case globe
+    case compass
     case window
+    case globe
     case bolt
 
     public var displayName: String {
         switch self {
-        case .compass: return "Compass"
-        case .arrow: return "Vane Arrow"
+        case .arrow: return "Vane (Minimal)"
+        case .compass: return "Arrow"
+        case .window: return "Branch"
         case .globe: return "Globe"
-        case .window: return "Browser"
-        case .bolt: return "Bolt"
+        case .bolt: return "Dot"
         }
     }
 
     public var sfSymbolName: String {
         switch self {
-        case .compass: return "safari"
-        case .arrow: return "location.north.line.fill"
+        case .arrow: return "location.fill"
+        case .compass: return "arrow.up.right"
+        case .window: return "arrow.triangle.branch"
         case .globe: return "globe"
-        case .window: return "macwindow"
-        case .bolt: return "bolt.fill"
+        case .bolt: return "smallcircle.filled.circle"
         }
     }
 }
