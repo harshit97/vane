@@ -12,8 +12,18 @@ public final class GlobalHotkeyManager {
         case openClipboardAlternative = 3
     }
 
-    private var eventHandlerRef: EventHandlerRef?
-    private var registeredRefs: [Action: EventHotKeyRef] = [:]
+    private static let hotKeySignature: OSType = 0x56414E45 // 'VANE'
+
+    private final class CallbackBox: @unchecked Sendable {
+        weak var manager: GlobalHotkeyManager?
+        init(manager: GlobalHotkeyManager) {
+            self.manager = manager
+        }
+    }
+
+    nonisolated(unsafe) private var eventHandlerRef: EventHandlerRef?
+    nonisolated(unsafe) private var registeredRefs: [Action: EventHotKeyRef] = [:]
+    nonisolated(unsafe) private var retainedBox: Unmanaged<CallbackBox>?
     public var onAction: ((Action) -> Void)?
 
     public init() {
@@ -21,11 +31,26 @@ public final class GlobalHotkeyManager {
     }
 
     deinit {
+        invalidateNonIsolated()
+    }
+
+    public func invalidate() {
+        invalidateNonIsolated()
+    }
+
+    nonisolated private func invalidateNonIsolated() {
         for (_, ref) in registeredRefs {
             UnregisterEventHotKey(ref)
         }
+        registeredRefs.removeAll()
         if let handler = eventHandlerRef {
             RemoveEventHandler(handler)
+            eventHandlerRef = nil
+        }
+        if let box = retainedBox {
+            box.takeUnretainedValue().manager = nil
+            box.release()
+            retainedBox = nil
         }
     }
 
@@ -50,7 +75,7 @@ public final class GlobalHotkeyManager {
     }
 
     private func register(action: Action, spec: HotkeySpec) {
-        let hotKeyID = EventHotKeyID(signature: OSType(0x56414E45), id: action.rawValue) // 'VANE'
+        let hotKeyID = EventHotKeyID(signature: Self.hotKeySignature, id: action.rawValue)
         var ref: EventHotKeyRef?
         let status = RegisterEventHotKey(
             spec.keyCode,
@@ -62,6 +87,8 @@ public final class GlobalHotkeyManager {
         )
         if status == noErr, let ref {
             registeredRefs[action] = ref
+        } else {
+            NSLog("Vane RegisterEventHotKey failed for action %u (OSStatus %d)", action.rawValue, status)
         }
     }
 
@@ -70,8 +97,9 @@ public final class GlobalHotkeyManager {
             eventClass: OSType(kEventClassKeyboard),
             eventKind: UInt32(kEventHotKeyPressed)
         )
-        let selfPtr = Unmanaged.passUnretained(self).toOpaque()
-        InstallEventHandler(
+        let box = Unmanaged.passRetained(CallbackBox(manager: self))
+        var handler: EventHandlerRef?
+        let status = InstallEventHandler(
             GetApplicationEventTarget(),
             { _, event, userData -> OSStatus in
                 guard let event, let userData else { return OSStatus(eventNotHandledErr) }
@@ -85,20 +113,38 @@ public final class GlobalHotkeyManager {
                     nil,
                     &hotKeyID
                 )
-                guard status == noErr, let action = Action(rawValue: hotKeyID.id) else {
+                guard status == noErr,
+                      hotKeyID.signature == GlobalHotkeyManager.hotKeySignature,
+                      let action = Action(rawValue: hotKeyID.id) else {
                     return OSStatus(eventNotHandledErr)
                 }
-                let manager = Unmanaged<GlobalHotkeyManager>.fromOpaque(userData).takeUnretainedValue()
+                let callbackBox = Unmanaged<CallbackBox>.fromOpaque(userData).takeUnretainedValue()
+                if Thread.isMainThread {
+                    return MainActor.assumeIsolated {
+                        guard let manager = callbackBox.manager else {
+                            return OSStatus(eventNotHandledErr)
+                        }
+                        manager.onAction?(action)
+                        return noErr
+                    }
+                }
                 DispatchQueue.main.async {
-                    manager.onAction?(action)
+                    callbackBox.manager?.onAction?(action)
                 }
                 return noErr
             },
             1,
             &eventType,
-            selfPtr,
-            &eventHandlerRef
+            box.toOpaque(),
+            &handler
         )
+        if status == noErr, let handler {
+            retainedBox = box
+            eventHandlerRef = handler
+        } else {
+            box.release()
+            NSLog("Vane InstallEventHandler failed (OSStatus %d)", status)
+        }
     }
 
     // MARK: - Helpers for UI Shortcut Recorder

@@ -76,12 +76,14 @@ public final class BrowserService {
         discoveredBrowsers = found
 
         // Custom apps added by the user (e.g. Safari PWAs, Unite wrappers, desktop apps)
+        var seenCustom = Set<String>()
         var customTuples: [(bundleID: String, name: String, url: URL)] = []
         for path in customAppPaths {
             let appURL = URL(fileURLWithPath: path)
             guard let bundle = Bundle(url: appURL),
                   let bundleID = bundle.bundleIdentifier,
-                  bundleID.lowercased() != selfBundleID.lowercased() else { continue }
+                  bundleID.lowercased() != selfBundleID.lowercased(),
+                  seenCustom.insert(bundleID.lowercased()).inserted else { continue }
             let name = (bundle.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
                 ?? (bundle.object(forInfoDictionaryKey: "CFBundleName") as? String)
                 ?? appURL.deletingPathExtension().lastPathComponent
@@ -130,7 +132,7 @@ public final class BrowserService {
 
     public func visibleTargets(config: VaneConfig) -> [(entry: ShownBrowserEntry, item: BrowserTargetItem)] {
         let entries = reconciledShownBrowsers(config: config)
-        let lookup = Dictionary(uniqueKeysWithValues: catalog.map { ($0.id, $0) })
+        let lookup = Dictionary(catalog.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         var out: [(ShownBrowserEntry, BrowserTargetItem)] = []
         for entry in entries where entry.visible {
             if let item = lookup[entry.id] {
@@ -171,6 +173,13 @@ public final class BrowserService {
             return found.appURL
         }
         return NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID)
+    }
+
+    public func fallbackBrowserAppURL() -> URL? {
+        if let known = discoveredBrowsers.first(where: { BrowserDiscovery.spec(for: $0.bundleID) != nil }) {
+            return known.appURL
+        }
+        return discoveredBrowsers.first?.appURL
     }
 
     /// Returns a compact, cached icon (downscaled to max 56x56pt @2x to stay memory-minimal).

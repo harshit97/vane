@@ -21,6 +21,15 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private var isScreenLocked: Bool = false
     private var isRulesPaused: Bool = false
+    private var hasFinishedLaunching: Bool = false
+    private var isHotkeyManagerLoaded: Bool = false
+    private var pendingAppleEvents: [PendingAppleEvent] = []
+
+    private enum PendingAppleEvent {
+        case route(url: URL, sourceBundleID: String?, isFn: Bool, isOption: Bool, isAirDrop: Bool)
+        case showSettings
+        case showPreview
+    }
 
     // MARK: - Application Lifecycle
 
@@ -47,6 +56,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             DispatchQueue.main.async {
                 self?.applyConfigSideEffects(newCfg)
             }
+        }
+        configStore.onError = { message in
+            NSLog("Vane ConfigStore error: %@", message)
         }
         configStore.startWatching()
 
@@ -82,6 +94,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         // Wire up global hotkeys
+        isHotkeyManagerLoaded = true
         hotkeyManager.onAction = { [weak self] action in
             guard let self else { return }
             switch action {
@@ -114,11 +127,53 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         // Ensure launch-at-login state matches saved config
         syncLaunchAtLogin(enabled: configStore.config.launchAtLogin)
 
+        // Drain any Apple Events queued during cold launch now that browsers/config/wiring are ready
+        hasFinishedLaunching = true
+        let queued = pendingAppleEvents
+        pendingAppleEvents.removeAll()
+        for pending in queued {
+            switch pending {
+            case .route(let url, let sourceBundleID, let isFn, let isOption, let isAirDrop):
+                routeURL(
+                    url,
+                    sourceAppBundleID: sourceBundleID,
+                    isFnPressed: isFn,
+                    isOptionPressed: isOption,
+                    isAirDrop: isAirDrop,
+                    isFromBrowserExtension: false
+                )
+            case .showSettings:
+                showSettingsWindow()
+            case .showPreview:
+                showPreviewPrompt()
+            }
+        }
+
+        // Surface any corrupt config load error after startup wiring completes
+        if let loadError = configStore.lastLoadError {
+            NSLog("Vane startup config warning: %@", loadError)
+            DispatchQueue.main.async {
+                let alert = NSAlert()
+                alert.alertStyle = .warning
+                alert.messageText = "Could not load Vane configuration"
+                alert.informativeText = loadError
+                alert.addButton(withTitle: "OK")
+                alert.runModal()
+            }
+        }
+
         // If user launched Vane directly with --settings flag (useful for testing), open Settings
         if CommandLine.arguments.contains("--settings") {
             showSettingsWindow()
         } else if CommandLine.arguments.contains("--preview-prompt") {
             showPreviewPrompt()
+        }
+    }
+
+    public func applicationWillTerminate(_ notification: Notification) {
+        configStore.stopWatching()
+        if isHotkeyManagerLoaded {
+            hotkeyManager.invalidate()
         }
     }
 
@@ -185,8 +240,33 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: - Apple Event URL Interception
 
+    private static func hasControlCharacters(_ str: String) -> Bool {
+        str.unicodeScalars.contains { $0.value < 0x20 || $0.value == 0x7F }
+    }
+
+    private static func isAllowedRoutableURL(_ url: URL, allowMailto: Bool) -> Bool {
+        let raw = url.absoluteString
+        guard !raw.isEmpty, !raw.hasPrefix("-"), !hasControlCharacters(raw),
+              let scheme = url.scheme?.lowercased() else {
+            return false
+        }
+        if scheme == "http" || scheme == "https" {
+            guard let host = url.host, !host.isEmpty, !host.hasPrefix("-") else {
+                return false
+            }
+            return true
+        }
+        if allowMailto && scheme == "mailto" {
+            return true
+        }
+        return false
+    }
+
     @objc private func handleGetURLEvent(_ event: NSAppleEventDescriptor, withReplyEvent replyEvent: NSAppleEventDescriptor) {
         guard let rawString = event.paramDescriptor(forKeyword: AEKeyword(keyDirectObject))?.stringValue,
+              !rawString.isEmpty,
+              !rawString.hasPrefix("-"),
+              !Self.hasControlCharacters(rawString),
               let url = URL(string: rawString) else {
             return
         }
@@ -200,7 +280,23 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
         // Handle custom vane:// URL scheme
         if url.scheme?.lowercased() == "vane" {
-            handleVaneSchemeURL(url, sourceBundleID: sourceBundleID, isOption: isOption)
+            handleVaneSchemeURL(url, sourceBundleID: sourceBundleID, isFn: isFn, isOption: isOption)
+            return
+        }
+
+        guard Self.isAllowedRoutableURL(url, allowMailto: true) else {
+            NSLog("Vane rejected disallowed incoming URL scheme: %@", url.scheme ?? "(none)")
+            return
+        }
+
+        guard hasFinishedLaunching else {
+            pendingAppleEvents.append(.route(
+                url: url,
+                sourceBundleID: sourceBundleID,
+                isFn: isFn,
+                isOption: isOption,
+                isAirDrop: isAirDrop
+            ))
             return
         }
 
@@ -229,28 +325,53 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         return nil
     }
 
-    private func handleVaneSchemeURL(_ url: URL, sourceBundleID: String?, isOption: Bool) {
+    private func handleVaneSchemeURL(_ url: URL, sourceBundleID: String?, isFn: Bool, isOption: Bool) {
         let host = url.host?.lowercased() ?? ""
-        if host == "settings" {
-            showSettingsWindow()
-            return
-        }
-        if host == "preview" {
-            showPreviewPrompt()
-            return
-        }
-        if let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
-           let targetStr = comps.queryItems?.first(where: { $0.name == "url" })?.value,
-           let targetURL = URL(string: targetStr) {
-            let fromExt = comps.queryItems?.first(where: { $0.name == "source" })?.value == "extension"
+        switch host {
+        case "settings":
+            if hasFinishedLaunching {
+                showSettingsWindow()
+            } else {
+                pendingAppleEvents.append(.showSettings)
+            }
+        case "preview":
+            if hasFinishedLaunching {
+                showPreviewPrompt()
+            } else {
+                pendingAppleEvents.append(.showPreview)
+            }
+        case "open":
+            guard let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
+                  let targetStr = comps.queryItems?.first(where: { $0.name == "url" })?.value,
+                  !targetStr.isEmpty,
+                  !targetStr.hasPrefix("-"),
+                  !Self.hasControlCharacters(targetStr),
+                  let targetURL = URL(string: targetStr),
+                  Self.isAllowedRoutableURL(targetURL, allowMailto: false) else {
+                NSLog("Vane rejected invalid vane://open target")
+                return
+            }
+            // Do not trust unauthenticated `source=extension` query parameter to bypass rules or force privileged behavior.
+            guard hasFinishedLaunching else {
+                pendingAppleEvents.append(.route(
+                    url: targetURL,
+                    sourceBundleID: sourceBundleID,
+                    isFn: isFn,
+                    isOption: isOption,
+                    isAirDrop: false
+                ))
+                return
+            }
             routeURL(
                 targetURL,
                 sourceAppBundleID: sourceBundleID,
-                isFnPressed: NSEvent.modifierFlags.contains(.function),
+                isFnPressed: isFn,
                 isOptionPressed: isOption,
                 isAirDrop: false,
-                isFromBrowserExtension: fromExt
+                isFromBrowserExtension: false
             )
+        default:
+            NSLog("Vane ignored unknown vane:// action: %@", host)
         }
     }
 
@@ -266,10 +387,16 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         forcePrompt: Bool = false,
         forceBackground: Bool = false
     ) {
+        guard Self.isAllowedRoutableURL(url, allowMailto: true) else {
+            NSLog("Vane rejected disallowed URL in routeURL: %@", url.scheme ?? "(none)")
+            return
+        }
+
         let cfg = configStore.config
 
         // If opt-in short-URL expansion is enabled and host is a known shortener, expand async first
         if cfg.advanced.expandRedirectsAndShortURLs &&
+            url.scheme?.lowercased() != "mailto" &&
             URLCleaner.isShortenerURL(url, customDomains: cfg.advanced.customShortenerDomains) {
             Task { @MainActor [weak self] in
                 guard let self else { return }

@@ -242,46 +242,78 @@ public enum BuiltInAppsRegistry {
 
     /// Rewrites certain web URLs to their native desktop URL scheme when opening directly in that app.
     public static func rewriteURLForNativeApp(_ url: URL, appID: String) -> URL {
+        func stripDefaultPort(_ comps: inout URLComponents) {
+            if comps.port == 443 || comps.port == 80 {
+                comps.port = nil
+            }
+        }
+
         switch appID {
         case "figma":
             if var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) {
+                stripDefaultPort(&comps)
                 comps.scheme = "figma"
                 return comps.url ?? url
             }
         case "linear":
             if var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) {
+                stripDefaultPort(&comps)
                 comps.scheme = "linear"
                 return comps.url ?? url
             }
         case "notion":
+            // Public `notion.site` pages should not be blindly rewritten to `notion://`
+            if let host = url.host?.lowercased(), host == "notion.site" || host.hasSuffix(".notion.site") {
+                return url
+            }
             if var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) {
+                stripDefaultPort(&comps)
                 comps.scheme = "notion"
                 return comps.url ?? url
             }
         case "microsoft-teams":
+            // Skip blind scheme rewrite on root teams.microsoft.com/
+            let trimmedPath = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            if trimmedPath.isEmpty {
+                return url
+            }
             if var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) {
+                stripDefaultPort(&comps)
                 comps.scheme = "msteams"
                 return comps.url ?? url
             }
         case "zoom":
-            // https://us02web.zoom.us/j/123456789?pwd=abc -> zoommtg://zoom.us/join?confno=123456789&pwd=abc
-            let parts = url.pathComponents
-            if let jIdx = parts.firstIndex(of: "j"), jIdx + 1 < parts.count {
-                let confno = parts[jIdx + 1]
-                var query = "action=join&confno=\(confno)"
-                if let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
-                   let pwd = comps.queryItems?.first(where: { $0.name == "pwd" })?.value {
-                    query += "&pwd=\(pwd)"
+            // https://us02web.zoom.us/j/123456789?pwd=abc -> zoommtg://us02web.zoom.us/join?action=join&confno=123456789&pwd=abc
+            let parts = url.pathComponents.filter { $0 != "/" }
+            guard let host = url.host, !host.isEmpty else { return url }
+            let supportedPrefixes: Set<String> = ["j", "s", "w", "my"]
+            if let idx = parts.firstIndex(where: { supportedPrefixes.contains($0.lowercased()) }),
+               idx + 1 < parts.count {
+                let confno = parts[idx + 1]
+                guard !confno.isEmpty else { return url }
+                var zoomComps = URLComponents()
+                zoomComps.scheme = "zoommtg"
+                zoomComps.host = host
+                zoomComps.path = "/join"
+                var items: [URLQueryItem] = [
+                    URLQueryItem(name: "action", value: "join"),
+                    URLQueryItem(name: "confno", value: confno)
+                ]
+                if let origComps = URLComponents(url: url, resolvingAgainstBaseURL: false),
+                   let pwd = origComps.queryItems?.first(where: { $0.name.lowercased() == "pwd" })?.value {
+                    items.append(URLQueryItem(name: "pwd", value: pwd))
                 }
-                if let host = url.host, let zoomURL = URL(string: "zoommtg://\(host)/join?\(query)") {
-                    return zoomURL
-                }
+                zoomComps.queryItems = items
+                return zoomComps.url ?? url
             }
         case "spotify":
-            // https://open.spotify.com/track/XYZ -> spotify:track:XYZ
-            let parts = url.pathComponents.filter { $0 != "/" }
-            if parts.count >= 2, ["track", "album", "artist", "playlist", "episode", "show"].contains(parts[0]) {
-                if let spURL = URL(string: "spotify:\(parts[0]):\(parts[1])") {
+            // https://open.spotify.com/intl-en/track/XYZ -> spotify:track:XYZ
+            var parts = url.pathComponents.filter { $0 != "/" }
+            if let first = parts.first, first.lowercased().hasPrefix("intl-") {
+                parts.removeFirst()
+            }
+            if parts.count >= 2, ["track", "album", "artist", "playlist", "episode", "show"].contains(parts[0].lowercased()) {
+                if let spURL = URL(string: "spotify:\(parts[0].lowercased()):\(parts[1])") {
                     return spURL
                 }
             }

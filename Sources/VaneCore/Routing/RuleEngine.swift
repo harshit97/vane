@@ -114,12 +114,25 @@ public final class RuleEngine: @unchecked Sendable {
         self.transformer = transformer
     }
 
+    /// Strips leading scheme (`scheme://`) only when valid RFC 3986 scheme precedes `://`.
+    private static func stripLeadingScheme(_ raw: String) -> String {
+        guard let range = raw.range(of: "://") else { return raw }
+        let schemePart = raw[..<range.lowerBound]
+        guard let first = schemePart.first, first.isLetter, first.isASCII,
+              schemePart.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "+" || $0 == "-" || $0 == ".") }) else {
+            return raw
+        }
+        return String(raw[range.upperBound...])
+    }
+
     /// Strips scheme (http/https) and leading www. for matching (matching documented UX semantics).
     public static func normalizedURLString(_ url: URL) -> String {
-        var str = url.absoluteString
-        if let range = str.range(of: "://") {
-            str = String(str[range.upperBound...])
+        let stripped = stripLeadingScheme(url.absoluteString)
+        guard stripped != url.absoluteString else {
+            // Non-hierarchical schemes (e.g. custom:foo?next=https://github.com/) keep full URL to prevent spoofing
+            return url.absoluteString
         }
+        var str = stripped
         if str.lowercased().hasPrefix("www.") {
             str = String(str.dropFirst(4))
         }
@@ -140,21 +153,22 @@ public final class RuleEngine: @unchecked Sendable {
             let host = Self.normalizedHost(url)
             guard !host.isEmpty else { return false }
             let domains = rawPattern.split(separator: ",").map {
-                cleanDomainToken(String($0))
+                cleanDomainToken(String($0), stripWWW: true)
             }.filter { !$0.isEmpty }
             return domains.contains { d in
                 if d.hasPrefix("*.") {
                     let suffix = String(d.dropFirst(2))
+                    guard !suffix.isEmpty else { return false }
                     return host.hasSuffix("." + suffix)
                 }
                 return host == d || host.hasSuffix("." + d)
             }
 
         case .hostname:
-            let host = Self.normalizedHost(url)
-            guard !host.isEmpty else { return false }
+            // Preserve `www.` distinction for exact hostname matching
+            guard let host = url.host?.lowercased(), !host.isEmpty else { return false }
             let hosts = rawPattern.split(separator: ",").map {
-                cleanDomainToken(String($0))
+                cleanDomainToken(String($0), stripWWW: false)
             }.filter { !$0.isEmpty }
             return hosts.contains { host == $0 }
 
@@ -200,14 +214,17 @@ public final class RuleEngine: @unchecked Sendable {
             return false
         }
 
-        let hasURLMatchers = !rule.urlMatchers.isEmpty
+        let activeURLMatchers = rule.urlMatchers.filter {
+            !$0.pattern.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        let hasURLMatchers = !activeURLMatchers.isEmpty
         let hasSourceApps = !rule.sourceApps.isEmpty
         guard hasURLMatchers || hasSourceApps || rule.airDropOnly else {
             return false
         }
 
         if hasURLMatchers {
-            let matchedAnyURL = rule.urlMatchers.contains { matches(matcher: $0, url: url) }
+            let matchedAnyURL = activeURLMatchers.contains { matches(matcher: $0, url: url) }
             if !matchedAnyURL { return false }
         }
 
@@ -226,6 +243,7 @@ public final class RuleEngine: @unchecked Sendable {
         installedBundleIDs: Set<String> = []
     ) -> RouteDecision {
         let start = DispatchTime.now().uptimeNanoseconds
+        let normalizedInstalled = Set(installedBundleIDs.map { $0.lowercased() })
         var trace: [String] = []
         var workingURL = context.originalURL
 
@@ -296,6 +314,50 @@ public final class RuleEngine: @unchecked Sendable {
             )
         }
 
+        // Helper shared between beforeBuiltInApps and afterBuiltInApps
+        func resolveMatchedRule(_ matched: RoutingRule, phase: String) -> RouteDecision {
+            var postURL = workingURL
+            if matched.transformEnabled && !matched.transformScript.isEmpty {
+                let outcome = transformer.transform(
+                    url: postURL,
+                    script: matched.transformScript,
+                    sourceAppBundleID: context.sourceAppBundleID
+                )
+                if let err = outcome.errorMessage {
+                    trace.append("Rule '\(matched.name)' JS transform error: \(err)")
+                } else if outcome.changed {
+                    trace.append("Rule '\(matched.name)' JS transform -> \(outcome.url.absoluteString)")
+                    postURL = outcome.url
+                }
+            }
+            trace.append("Matched rule (\(phase)): '\(matched.name)' -> \(matched.destination.idKey)")
+            var finalDest = matched.destination
+            // Avoid sending a link straight back to the same non-browser sending app
+            if case .app(let targetID) = finalDest,
+               let src = context.sourceAppBundleID,
+               targetID.lowercased() == src.lowercased() {
+                let fallback = config.primaryDestination
+                if case .app(let primaryID) = fallback, primaryID.lowercased() == src.lowercased() {
+                    trace.append("Skipped loop back to sending app \(src); primary also matches sender, falling back to Prompt")
+                    finalDest = .prompt
+                } else {
+                    trace.append("Skipped loop back to sending app \(src); falling back to Primary")
+                    finalDest = fallback
+                }
+            }
+            if finalDest == .prompt && context.isScreenLocked && config.prompt.skipWhenScreenLocked {
+                trace.append("Screen locked -> skipping prompt to Alternative destination")
+                finalDest = config.alternativeDestination
+            }
+            return finalize(
+                url: postURL,
+                destination: finalDest,
+                ruleName: matched.name.isEmpty ? "Unnamed Rule" : matched.name,
+                openInBackground: matched.openInBackground,
+                forceNewWindow: matched.forceNewWindow
+            )
+        }
+
         // 4. Browser extension force-prompt override
         if context.isFromBrowserExtension && config.advanced.forcePromptFromExtension && !context.isOptionPressed {
             trace.append("Browser extension requested prompt")
@@ -314,40 +376,7 @@ public final class RuleEngine: @unchecked Sendable {
             url: workingURL,
             context: context
         ) {
-            var postURL = workingURL
-            if matched.transformEnabled && !matched.transformScript.isEmpty {
-                let outcome = transformer.transform(
-                    url: postURL,
-                    script: matched.transformScript,
-                    sourceAppBundleID: context.sourceAppBundleID
-                )
-                if let err = outcome.errorMessage {
-                    trace.append("Rule '\(matched.name)' JS transform error: \(err)")
-                } else if outcome.changed {
-                    trace.append("Rule '\(matched.name)' JS transform -> \(outcome.url.absoluteString)")
-                    postURL = outcome.url
-                }
-            }
-            trace.append("Matched rule (before built-in): '\(matched.name)' -> \(matched.destination.idKey)")
-            var finalDest = matched.destination
-            // Avoid sending a link straight back to the same non-browser sending app
-            if case .app(let targetID) = finalDest,
-               let src = context.sourceAppBundleID,
-               targetID.lowercased() == src.lowercased() {
-                trace.append("Skipped loop back to sending app \(src); falling back to Primary")
-                finalDest = config.primaryDestination
-            }
-            if finalDest == .prompt && context.isScreenLocked && config.prompt.skipWhenScreenLocked {
-                trace.append("Screen locked -> skipping prompt to Alternative destination")
-                finalDest = config.alternativeDestination
-            }
-            return finalize(
-                url: postURL,
-                destination: finalDest,
-                ruleName: matched.name.isEmpty ? "Unnamed Rule" : matched.name,
-                openInBackground: matched.openInBackground,
-                forceNewWindow: matched.forceNewWindow
-            )
+            return resolveMatchedRule(matched, phase: "before built-in")
         }
 
         // 7. Built-in Apps overrides
@@ -363,19 +392,31 @@ public final class RuleEngine: @unchecked Sendable {
                 continue
             }
             if case .app(let targetID) = overrideDest {
-                if !installedBundleIDs.isEmpty && !installedBundleIDs.contains(targetID) {
+                if !normalizedInstalled.isEmpty && !normalizedInstalled.contains(targetID.lowercased()) {
                     trace.append("Built-in app '\(appDef.name)' target \(targetID) not installed; continuing")
                     continue
                 }
-                let rewritten = BuiltInAppsRegistry.rewriteURLForNativeApp(workingURL, appID: appDef.id)
-                if rewritten != workingURL {
-                    trace.append("Built-in app '\(appDef.name)' scheme rewrite -> \(rewritten.absoluteString)")
+                let isNativeCandidate = appDef.candidateBundleIDs.contains { $0.lowercased() == targetID.lowercased() }
+                let outURL: URL
+                if isNativeCandidate {
+                    let rewritten = BuiltInAppsRegistry.rewriteURLForNativeApp(workingURL, appID: appDef.id)
+                    if rewritten != workingURL {
+                        trace.append("Built-in app '\(appDef.name)' scheme rewrite -> \(rewritten.absoluteString)")
+                    }
+                    outURL = rewritten
+                } else {
+                    outURL = workingURL
                 }
                 trace.append("Matched built-in app '\(appDef.name)' -> \(targetID)")
-                return finalize(url: rewritten, destination: overrideDest, ruleName: "App: \(appDef.name)")
+                return finalize(url: outURL, destination: overrideDest, ruleName: "App: \(appDef.name)")
             } else {
-                trace.append("Matched built-in app '\(appDef.name)' -> \(overrideDest.idKey)")
-                return finalize(url: workingURL, destination: overrideDest, ruleName: "App: \(appDef.name)")
+                var finalDest = overrideDest
+                if finalDest == .prompt && context.isScreenLocked && config.prompt.skipWhenScreenLocked {
+                    trace.append("Screen locked -> skipping built-in prompt to Alternative destination")
+                    finalDest = config.alternativeDestination
+                }
+                trace.append("Matched built-in app '\(appDef.name)' -> \(finalDest.idKey)")
+                return finalize(url: workingURL, destination: finalDest, ruleName: "App: \(appDef.name)")
             }
         }
 
@@ -385,28 +426,7 @@ public final class RuleEngine: @unchecked Sendable {
             url: workingURL,
             context: context
         ) {
-            var postURL = workingURL
-            if matched.transformEnabled && !matched.transformScript.isEmpty {
-                let outcome = transformer.transform(
-                    url: postURL,
-                    script: matched.transformScript,
-                    sourceAppBundleID: context.sourceAppBundleID
-                )
-                if let err = outcome.errorMessage {
-                    trace.append("Rule '\(matched.name)' JS transform error: \(err)")
-                } else if outcome.changed {
-                    trace.append("Rule '\(matched.name)' JS transform -> \(outcome.url.absoluteString)")
-                    postURL = outcome.url
-                }
-            }
-            trace.append("Matched rule (after built-in): '\(matched.name)' -> \(matched.destination.idKey)")
-            return finalize(
-                url: postURL,
-                destination: matched.destination,
-                ruleName: matched.name.isEmpty ? "Unnamed Rule" : matched.name,
-                openInBackground: matched.openInBackground,
-                forceNewWindow: matched.forceNewWindow
-            )
+            return resolveMatchedRule(matched, phase: "after built-in")
         }
 
         // 9. Force HTTPS on unmatched http:// URLs (except local addresses)
@@ -439,19 +459,26 @@ public final class RuleEngine: @unchecked Sendable {
         return nil
     }
 
-    private func cleanDomainToken(_ raw: String) -> String {
-        let s = stripSchemeAndWWW(raw.trimmingCharacters(in: .whitespacesAndNewlines)).lowercased()
-        if let slash = s.firstIndex(of: "/") {
-            return String(s[..<slash])
+    private func cleanDomainToken(_ raw: String, stripWWW: Bool) -> String {
+        var s = Self.stripLeadingScheme(raw.trimmingCharacters(in: .whitespacesAndNewlines)).lowercased()
+        if stripWWW && s.hasPrefix("www.") {
+            s = String(s.dropFirst(4))
+        }
+        if let end = s.firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" }) {
+            s = String(s[..<end])
+        }
+        // Strip :port (skip bracketed IPv6 literals)
+        if !s.hasPrefix("["), let colon = s.lastIndex(of: ":") {
+            let portPart = s[s.index(after: colon)...]
+            if !portPart.isEmpty && portPart.allSatisfy(\.isNumber) {
+                s = String(s[..<colon])
+            }
         }
         return s
     }
 
     private func stripSchemeAndWWW(_ raw: String) -> String {
-        var s = raw
-        if let range = s.range(of: "://") {
-            s = String(s[range.upperBound...])
-        }
+        var s = Self.stripLeadingScheme(raw)
         if s.lowercased().hasPrefix("www.") {
             s = String(s.dropFirst(4))
         }

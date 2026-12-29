@@ -28,11 +28,15 @@ public struct BrowserProfileInfo: Codable, Hashable, Identifiable, Sendable {
         self.directory = directory
         self.displayName = displayName
         self.avatarPath = avatarPath
-        let words = displayName.split(separator: " ")
+        let words = displayName
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { !$0.isEmpty }
         if words.count >= 2, let a = words[0].first, let b = words[1].first {
             self.initials = "\(a)\(b)".uppercased()
+        } else if let firstWord = words.first {
+            self.initials = String(firstWord.prefix(2)).uppercased()
         } else {
-            self.initials = String(displayName.prefix(2)).uppercased()
+            self.initials = "?"
         }
     }
 }
@@ -157,7 +161,7 @@ public enum BrowserDiscovery {
             KnownBrowserSpec(bundleID: "org.mozilla.nightly", family: .gecko, dataDirectoryRelativePath: "Firefox", privateFlag: "-private-window"),
             KnownBrowserSpec(bundleID: "org.mozilla.firefoxdeveloperedition", family: .gecko, dataDirectoryRelativePath: "Firefox", privateFlag: "-private-window"),
             KnownBrowserSpec(bundleID: "app.zen-browser.zen", family: .gecko, dataDirectoryRelativePath: "zen", privateFlag: "-private-window"),
-            KnownBrowserSpec(bundleID: "org.mozilla.librewolf", family: .gecko, dataDirectoryRelativePath: nil, privateFlag: "-private-window"),
+            KnownBrowserSpec(bundleID: "org.mozilla.librewolf", family: .gecko, dataDirectoryRelativePath: "LibreWolf", privateFlag: "-private-window"),
 
             // WebKit / Safari
             KnownBrowserSpec(bundleID: "com.apple.Safari", family: .webkit, dataDirectoryRelativePath: nil, privateFlag: nil),
@@ -224,30 +228,37 @@ public enum BrowserDiscovery {
         }
     }
 
-    /// Parses Firefox / Zen `profiles.ini` into profile descriptors.
+    /// Parses Firefox / Zen / LibreWolf `profiles.ini` into profile descriptors.
     public static func parseFirefoxProfilesIni(
         contents: String,
         browserBundleID: String
     ) -> [BrowserProfileInfo] {
         var profiles: [BrowserProfileInfo] = []
+        var seenDirectories = Set<String>()
         var currentSection: String?
         var currentName: String?
-        var currentPath: String?
+
+        func isProfileSection(_ section: String) -> Bool {
+            guard section.hasPrefix("Profile") else { return false }
+            let suffix = section.dropFirst(7)
+            return !suffix.isEmpty && suffix.allSatisfy { $0.isASCII && $0.isNumber }
+        }
 
         func flush() {
-            guard let sec = currentSection, sec.hasPrefix("Profile"),
-                  let name = currentName, !name.isEmpty else {
+            guard let sec = currentSection, isProfileSection(sec),
+                  let name = currentName?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !name.isEmpty else {
                 return
             }
-            // Skip internal default-release noise only if completely blank; keep all named profiles
-            let dir = currentPath ?? name
+            let dedupeKey = name.lowercased()
+            guard !seenDirectories.contains(dedupeKey) else { return }
+            seenDirectories.insert(dedupeKey)
             profiles.append(BrowserProfileInfo(
                 browserBundleID: browserBundleID,
                 directory: name,
                 displayName: name,
                 avatarPath: nil
             ))
-            _ = dir
         }
 
         for rawLine in contents.split(whereSeparator: \.isNewline) {
@@ -256,14 +267,11 @@ public enum BrowserDiscovery {
                 flush()
                 currentSection = String(line.dropFirst().dropLast())
                 currentName = nil
-                currentPath = nil
             } else if let eq = line.firstIndex(of: "=") {
                 let key = line[..<eq].trimmingCharacters(in: .whitespaces)
                 let val = line[line.index(after: eq)...].trimmingCharacters(in: .whitespaces)
                 if key == "Name" {
                     currentName = val
-                } else if key == "Path" {
-                    currentPath = val
                 }
             }
         }
@@ -299,13 +307,41 @@ public enum BrowserDiscovery {
         }
     }
 
-    // MARK: - Launch Arguments Builder
+    // MARK: - Launch Validation & Arguments Builder
+
+    public static func isValidProfileDirectory(_ profile: String) -> Bool {
+        guard !profile.isEmpty,
+              !profile.hasPrefix("-"),
+              !profile.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) else {
+            return false
+        }
+        return true
+    }
+
+    public static func isValidLaunchURL(_ url: URL) -> Bool {
+        let raw = url.absoluteString
+        guard !raw.isEmpty,
+              !raw.hasPrefix("-"),
+              !raw.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = url.host,
+              !host.isEmpty,
+              !host.hasPrefix("-") else {
+            return false
+        }
+        return true
+    }
 
     public static func launchArguments(
         for destination: Destination,
         url: URL,
         forceNewWindow: Bool = false
     ) -> [String] {
+        guard isValidLaunchURL(url) else {
+            return []
+        }
+
         guard case .browser(let bundleID, let profileDir, let isPrivate) = destination else {
             return [url.absoluteString]
         }
@@ -314,6 +350,9 @@ public enum BrowserDiscovery {
         var args: [String] = []
 
         if let prof = profileDir, !prof.isEmpty {
+            guard isValidProfileDirectory(prof) else {
+                return []
+            }
             switch spec?.family {
             case .chromium:
                 args.append("--profile-directory=\(prof)")
@@ -338,6 +377,10 @@ public enum BrowserDiscovery {
             }
         }
 
+        // Prevent positional URL from ever being parsed as a CLI flag
+        if spec?.family == .chromium || spec?.family == .opera || spec?.family == .gecko {
+            args.append("--")
+        }
         args.append(url.absoluteString)
         return args
     }
@@ -357,8 +400,8 @@ public enum BrowserDiscovery {
                 isPrivate: false
             ))
 
-            // Profile entries (if browser has multiple profiles or named profiles)
-            if browser.profiles.count > 1 {
+            // Profile entries (if browser supports profiles and has multiple profiles)
+            if browser.supportsProfiles && browser.profiles.count > 1 {
                 for profile in browser.profiles {
                     items.append(BrowserTargetItem(
                         destination: .browser(bundleID: browser.bundleID, profileDirectory: profile.directory, isPrivate: false),

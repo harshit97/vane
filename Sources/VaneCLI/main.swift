@@ -5,13 +5,13 @@ enum VaneCLI {
     static func run() {
         let args = Array(CommandLine.arguments.dropFirst())
         guard let sub = args.first else {
-            printUsage()
+            printUsage(to: stdout)
             return
         }
 
         switch sub {
         case "test":
-            guard args.count >= 2, let url = URL(string: args[1]) else {
+            guard args.count >= 2, let url = URL(string: args[1]), url.scheme != nil else {
                 fputs("Usage: vane-cli test <url> [--source <bundleID>] [--fn] [--airdrop]\n", stderr)
                 exit(1)
             }
@@ -21,7 +21,11 @@ enum VaneCLI {
             var i = 2
             while i < args.count {
                 switch args[i] {
-                case "--source" where i + 1 < args.count:
+                case "--source":
+                    guard i + 1 < args.count, !args[i + 1].isEmpty, !args[i + 1].hasPrefix("-") else {
+                        fputs("Error: --source requires a bundle identifier argument\n", stderr)
+                        exit(1)
+                    }
                     sourceApp = args[i + 1]
                     i += 2
                 case "--fn":
@@ -31,10 +35,15 @@ enum VaneCLI {
                     airDrop = true
                     i += 1
                 default:
-                    i += 1
+                    fputs("Error: unknown flag '\(args[i])'\n", stderr)
+                    fputs("Usage: vane-cli test <url> [--source <bundleID>] [--fn] [--airdrop]\n", stderr)
+                    exit(1)
                 }
             }
             let store = ConfigStore()
+            if let err = store.lastLoadError {
+                fputs("Warning: \(err)\n", stderr)
+            }
             let engine = RuleEngine()
             let ctx = RouteContext(
                 originalURL: url,
@@ -56,7 +65,7 @@ enum VaneCLI {
             }
 
         case "clean":
-            guard args.count >= 2, let url = URL(string: args[1]) else {
+            guard args.count == 2, let url = URL(string: args[1]), url.scheme != nil else {
                 fputs("Usage: vane-cli clean <url>\n", stderr)
                 exit(1)
             }
@@ -67,20 +76,26 @@ enum VaneCLI {
         case "config-path":
             print(ConfigStore.defaultConfigURL.path)
 
+        case "-h", "--help", "help":
+            printUsage(to: stdout)
+
         default:
-            printUsage()
+            fputs("Error: unknown command '\(sub)'\n", stderr)
+            printUsage(to: stderr)
+            exit(1)
         }
     }
 
-    static func printUsage() {
-        print("""
+    static func printUsage(to stream: UnsafeMutablePointer<FILE>) {
+        fputs("""
         vane-cli — Vane routing inspector
 
         Commands:
           vane-cli test <url> [--source <bundleID>] [--fn] [--airdrop]
           vane-cli clean <url>
           vane-cli config-path
-        """)
+        
+        """, stream)
     }
 }
 

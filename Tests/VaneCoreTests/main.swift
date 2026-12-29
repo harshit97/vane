@@ -273,21 +273,21 @@ t.run("Chromium & Firefox profile parsing + launch arguments") {
             for: .browser(bundleID: "com.google.Chrome", profileDirectory: "Profile 1", isPrivate: false),
             url: URL(string: "https://example.com")!
         ),
-        ["--profile-directory=Profile 1", "https://example.com"]
+        ["--profile-directory=Profile 1", "--", "https://example.com"]
     )
     try t.expectEqual(
         BrowserDiscovery.launchArguments(
             for: .browser(bundleID: "com.microsoft.edgemac", profileDirectory: nil, isPrivate: true),
             url: URL(string: "https://example.com")!
         ),
-        ["--inprivate", "https://example.com"]
+        ["--inprivate", "--", "https://example.com"]
     )
     try t.expectEqual(
         BrowserDiscovery.launchArguments(
             for: .browser(bundleID: "org.mozilla.firefox", profileDirectory: nil, isPrivate: true),
             url: URL(string: "https://example.com")!
         ),
-        ["-private-window", "https://example.com"]
+        ["-private-window", "--", "https://example.com"]
     )
 }
 
@@ -339,6 +339,386 @@ t.run("ConfigStore round-trip & hot-path routing speed (< 2000 µs)") {
     try t.expectEqual(decision.matchedRuleName, "Fast Regex")
     try t.expect(decision.elapsedMicroseconds < 2_000, "Latency \(decision.elapsedMicroseconds) µs exceeded 2000 µs")
     print("    (hot-path regex routing latency: \(decision.elapsedMicroseconds) µs)")
+}
+
+// MARK: - Batch A Regression Tests
+
+t.run("Tolerant VaneConfig decoding & Destination normalization/idKey collision fix") {
+    let minimalJSON = """
+    {
+      "primaryDestination": { "browser": { "bundleID": "com.apple.Safari", "profileDirectory": "" } },
+      "rules": [
+        { "name": "Partial Rule", "destination": { "copyURL": {} } }
+      ],
+      "shownBrowsers": [
+        { "id": "stale-id-should-be-ignored", "destination": { "browser": { "bundleID": "com.google.Chrome", "profileDirectory": "Work" } } }
+      ],
+      "prompt": {},
+      "extras": {},
+      "advanced": { "hotkeys": {} }
+    }
+    """.data(using: .utf8)!
+
+    let decoded = try JSONDecoder().decode(VaneConfig.self, from: minimalJSON)
+    try t.expectEqual(decoded.schemaVersion, VaneConfig.currentSchemaVersion)
+    try t.expectEqual(decoded.primaryDestination, .browser(bundleID: "com.apple.Safari", profileDirectory: nil, isPrivate: false))
+    try t.expectEqual(decoded.primaryDestination.profileDirectory, nil)
+    try t.expectEqual(decoded.rules.count, 1)
+    try t.expectEqual(decoded.rules[0].name, "Partial Rule")
+    try t.expectEqual(decoded.rules[0].enabled, true)
+    try t.expectEqual(decoded.rules[0].runOrder, .beforeBuiltInApps)
+    try t.expectEqual(decoded.shownBrowsers.count, 1)
+    try t.expectEqual(decoded.shownBrowsers[0].id, "browser:com.google.Chrome:Work")
+    try t.expectEqual(decoded.shownBrowsers[0].visible, true)
+
+    // nil vs "" normalization in Equatable & Hashable
+    let dNil = Destination.browser(bundleID: "com.google.Chrome", profileDirectory: nil, isPrivate: false)
+    let dEmpty = Destination.browser(bundleID: "com.google.Chrome", profileDirectory: "", isPrivate: false)
+    try t.expectEqual(dNil, dEmpty)
+    try t.expectEqual(dNil.hashValue, dEmpty.hashValue)
+    try t.expectEqual(dNil.idKey, dEmpty.idKey)
+
+    // profileDirectory containing `:private` must NOT collide with `isPrivate: true`
+    let dColon = Destination.browser(bundleID: "com.google.Chrome", profileDirectory: "foo:private", isPrivate: false)
+    let dPriv = Destination.browser(bundleID: "com.google.Chrome", profileDirectory: "foo", isPrivate: true)
+    try t.expect(dColon.idKey != dPriv.idKey, "idKey collision: \(dColon.idKey) == \(dPriv.idKey)")
+    try t.expect(dColon != dPriv)
+}
+
+t.run("ConfigStore corrupt backup deduplication & HistoryStore clear-vs-record + lossy decoding") {
+    let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("vane-batch-a-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: tmpDir) }
+    try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+
+    // Corrupt config should expose lastLoadError and not spawn duplicate backups
+    let cfgURL = tmpDir.appendingPathComponent("config.json")
+    try Data("{ not valid json".utf8).write(to: cfgURL)
+    let s1 = ConfigStore(configURL: cfgURL)
+    let s2 = ConfigStore(configURL: cfgURL)
+    try t.expect(s1.lastLoadError != nil)
+    try t.expect(s2.lastLoadError != nil)
+    let backups = try FileManager.default.contentsOfDirectory(at: tmpDir, includingPropertiesForKeys: nil)
+        .filter { $0.lastPathComponent.hasPrefix("config.corrupt-") }
+    try t.expectEqual(backups.count, 1, "Expected exactly 1 corrupt backup, got \(backups.count)")
+
+    // HistoryStore default lives in History/ subdirectory
+    try t.expectEqual(HistoryStore.defaultHistoryURL.deletingLastPathComponent().lastPathComponent, "History")
+
+    // HistoryStore lossy decoding keeps valid entries when one entry is corrupt
+    let histDir = tmpDir.appendingPathComponent("History")
+    let histURL = histDir.appendingPathComponent("history.json")
+    try FileManager.default.createDirectory(at: histDir, withIntermediateDirectories: true)
+    let goodEntry = RoutingLogEntry(
+        originalURL: "https://example.com",
+        finalURL: "https://example.com",
+        sourceAppBundleID: "com.apple.mail",
+        destinationKey: "browser:com.apple.Safari:",
+        destinationDisplayName: "Safari",
+        matchedRuleName: nil,
+        trace: ["ok"],
+        elapsedMicroseconds: 10
+    )
+    let goodData = try JSONEncoder().encode(goodEntry)
+    let goodJSON = String(data: goodData, encoding: .utf8)!
+    let mixedJSON = "[\(goodJSON), {\"corrupt\": true, \"missing_required\": 123}]"
+    try Data(mixedJSON.utf8).write(to: histURL)
+
+    let hs = HistoryStore(historyURL: histURL, loadPersisted: true)
+    try t.expectEqual(hs.historyEntries().count, 1)
+    try t.expectEqual(hs.historyEntries()[0].originalURL, "https://example.com")
+
+    // Concurrent record vs clearHistory must never resurrect history.json after clearHistory returns
+    let raceHistURL = histDir.appendingPathComponent("race-history.json")
+    let raceStore = HistoryStore(historyURL: raceHistURL, loadPersisted: false)
+    let group = DispatchGroup()
+    for i in 0..<20 {
+        group.enter()
+        DispatchQueue.global().async {
+            let e = RoutingLogEntry(
+                originalURL: "https://example.com/\(i)",
+                finalURL: "https://example.com/\(i)",
+                sourceAppBundleID: nil,
+                destinationKey: "prompt",
+                destinationDisplayName: "Prompt",
+                matchedRuleName: nil,
+                trace: [],
+                elapsedMicroseconds: 1
+            )
+            raceStore.record(e, persistToHistory: true)
+            group.leave()
+        }
+    }
+    group.wait()
+    raceStore.clearHistory()
+    raceStore.flush()
+    try t.expect(!FileManager.default.fileExists(atPath: raceHistURL.path), "history.json resurrected after clearHistory()")
+    try t.expectEqual(raceStore.historyEntries().count, 0)
+
+    // Verify 0600 permissions when written
+    raceStore.record(goodEntry, persistToHistory: true)
+    raceStore.flush()
+    let attrs = try FileManager.default.attributesOfItem(atPath: raceHistURL.path)
+    let perms = (attrs[.posixPermissions] as? NSNumber)?.intValue
+    try t.expectEqual(perms, 0o600, "Expected 0600 permissions on history.json")
+
+    // ConfigStore concurrent updates must not lose any updates
+    let concCfgURL = tmpDir.appendingPathComponent("concurrent-config.json")
+    let concStore = ConfigStore(configURL: concCfgURL)
+    let ug = DispatchGroup()
+    for i in 0..<25 {
+        ug.enter()
+        DispatchQueue.global().async {
+            concStore.update { cfg in
+                cfg.customAppPaths.append("/Applications/App\(i).app")
+            }
+            ug.leave()
+        }
+    }
+    ug.wait()
+    try t.expectEqual(concStore.config.customAppPaths.count, 25)
+}
+
+t.run("URLCleaner regression: non-destructive params, anchored hosts, encoding preservation, IPv4/IPv6, Songlink, mailto") {
+    // Generic / app-breaking params must NOT be stripped globally
+    let safeParamsURL = URL(string: "https://example.com/search?j=1&l=en&u=alice&nd=2&pt=3&th=1&qid=9&psc=1&smid=x&partner=foo&promo=save&at_token=secret&mc_id=42&pk_key=abc&ved=keep&trk=keep")!
+    try t.expectEqual(URLCleaner.stripTrackingParameters(safeParamsURL).absoluteString, safeParamsURL.absoluteString)
+
+    // Site-specific params moved to Google / Amazon / LinkedIn
+    let googleURL = URL(string: "https://www.google.com/search?q=swift&ved=123&ei=456&oq=sw")!
+    try t.expectEqual(URLCleaner.stripTrackingParameters(googleURL).absoluteString, "https://www.google.com/search?q=swift")
+    let amazonURL = URL(string: "https://www.amazon.com/dp/B012345678?qid=999&psc=1&th=1&smid=ATVPDKIKX0DER")!
+    try t.expectEqual(URLCleaner.stripTrackingParameters(amazonURL).absoluteString, "https://www.amazon.com/dp/B012345678")
+    let liURL = URL(string: "https://www.linkedin.com/in/example/?trk=public&trkinfo=abc")!
+    try t.expectEqual(URLCleaner.stripTrackingParameters(liURL).absoluteString, "https://www.linkedin.com/in/example/")
+
+    // Raw encoding & valueless flag preservation
+    let encodedURL = URL(string: "https://example.com/items?debug&q=a%2Fb+c&utm_source=x")!
+    try t.expectEqual(URLCleaner.stripTrackingParameters(encodedURL).absoluteString, "https://example.com/items?debug&q=a%2Fb+c")
+
+    // Anchored redirect hosts (no spoofing via substring/suffix)
+    let evilFB = URL(string: "https://evilfacebook.com/l.php?u=https%3A%2F%2Fattacker.example")!
+    try t.expectEqual(URLCleaner.unwrapRedirects(evilFB).absoluteString, evilFB.absoluteString)
+    let evilIG = URL(string: "https://notinstagram.com/l.php?u=https%3A%2F%2Fattacker.example")!
+    try t.expectEqual(URLCleaner.unwrapRedirects(evilIG).absoluteString, evilIG.absoluteString)
+    let evilMsg = URL(string: "https://fakemessenger.com/l.php?u=https%3A%2F%2Fattacker.example")!
+    try t.expectEqual(URLCleaner.unwrapRedirects(evilMsg).absoluteString, evilMsg.absoluteString)
+    let evilGoogle = URL(string: "https://evil.google.attacker.com/url?q=https://attacker.example")!
+    try t.expectEqual(URLCleaner.unwrapRedirects(evilGoogle).absoluteString, evilGoogle.absoluteString)
+
+    // Proofpoint v3 last `__;` & `*` escape + no double-decode
+    let ppNested = URL(string: "https://urldefense.com/v3/__https://example.com/a__b__;!!xyz__;!!end")!
+    try t.expectEqual(URLCleaner.unwrapRedirects(ppNested).absoluteString, "https://example.com/a__b__;!!xyz")
+    let ppStar = URL(string: "https://urldefense.com/v3/__https://example.com/foo**bar__;!!abc")!
+    try t.expectEqual(URLCleaner.unwrapRedirects(ppStar).absoluteString, "https://example.com/foo*bar")
+    let safeLinksEncoded = URL(string: "https://nam01.safelinks.protection.outlook.com/?url=https%3A%2F%2Fexample.com%2F%3Fp%3Da%252Fb")!
+    try t.expectEqual(URLCleaner.unwrapRedirects(safeLinksEncoded).absoluteString, "https://example.com/?p=a%2Fb")
+
+    // isLocalOrPrivateHost proper IP parsing
+    try t.expect(!URLCleaner.isLocalOrPrivateHost("10.example.com"))
+    try t.expect(!URLCleaner.isLocalOrPrivateHost("127.example.com"))
+    try t.expect(URLCleaner.isLocalOrPrivateHost("127.0.0.1"))
+    try t.expect(URLCleaner.isLocalOrPrivateHost("100.64.0.1"))
+    try t.expect(URLCleaner.isLocalOrPrivateHost("[::ffff:127.0.0.1]"))
+    try t.expect(URLCleaner.isLocalOrPrivateHost("[::1]"))
+    try t.expect(URLCleaner.isLocalOrPrivateHost("[fe80::1%en0]"))
+    try t.expect(URLCleaner.isLocalOrPrivateHost("fd12:3456:789a::1"))
+    try t.expect(!URLCleaner.isLocalOrPrivateHost("93.184.216.34"))
+
+    // Songlink strips tracking params, handles play.spotify.com, does not double-encode `%`
+    let spDirty = URL(string: "https://play.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT?si=trackme")!
+    let sl = URLCleaner.convertMusicURLToSonglink(spDirty)
+    try t.expect(sl != nil)
+    try t.expect(!sl!.absoluteString.contains("si=trackme"))
+    let spIntl = URL(string: "https://open.spotify.com/intl-en/track/4cOdK2wGLETKBW3PvgPWqT?si=abc")!
+    try t.expect(URLCleaner.convertMusicURLToSonglink(spIntl) != nil)
+
+    // mailto cleanup strips query and percent-decodes
+    try t.expectEqual(URLCleaner.stripMailtoPrefix("mailto:ada%2Blovelace@example.com?subject=Hello"), "ada+lovelace@example.com")
+}
+
+t.run("RuleEngine & BuiltInApps regression: afterBuiltInApps guards, case-insensitive IDs, scheme safety, hostname www, Zoom/Spotify/Notion/Teams") {
+    let engine = RuleEngine()
+
+    // afterBuiltInApps must enforce sending-app loop prevention (including when primaryDestination also matches sender!)
+    var cfg = VaneConfig()
+    cfg.primaryDestination = .app(bundleID: "com.acme.Reader")
+    cfg.alternativeDestination = .browser(bundleID: "com.apple.Safari")
+    cfg.prompt.skipWhenScreenLocked = true
+    cfg.rules = [
+        RoutingRule(
+            name: "After Loop",
+            destination: .app(bundleID: "com.acme.Reader"),
+            urlMatchers: [URLMatcher(kind: .domain, pattern: "example.com")],
+            runOrder: .afterBuiltInApps
+        )
+    ]
+    let afterLoop = engine.resolve(
+        context: RouteContext(
+            originalURL: URL(string: "https://example.com/doc")!,
+            sourceAppBundleID: "com.acme.Reader",
+            isScreenLocked: true
+        ),
+        config: cfg
+    )
+    // Primary also matches sender -> falls back to .prompt -> screen locked skips to alternative
+    try t.expectEqual(afterLoop.destination, .browser(bundleID: "com.apple.Safari"))
+
+    // Built-in app override to .prompt respects skipWhenScreenLocked
+    var builtInPromptCfg = VaneConfig()
+    builtInPromptCfg.primaryDestination = .browser(bundleID: "com.google.Chrome")
+    builtInPromptCfg.alternativeDestination = .browser(bundleID: "org.mozilla.firefox")
+    builtInPromptCfg.prompt.skipWhenScreenLocked = true
+    builtInPromptCfg.builtInAppOverrides["figma"] = .prompt
+    let figmaLocked = engine.resolve(
+        context: RouteContext(
+            originalURL: URL(string: "https://www.figma.com/design/123/Test")!,
+            isScreenLocked: true
+        ),
+        config: builtInPromptCfg
+    )
+    try t.expectEqual(figmaLocked.destination, .browser(bundleID: "org.mozilla.firefox"))
+
+    // Case-insensitive installedBundleIDs matching
+    var caseCfg = VaneConfig()
+    caseCfg.primaryDestination = .browser(bundleID: "com.apple.Safari")
+    caseCfg.builtInAppOverrides["figma"] = .app(bundleID: "com.figma.desktop")
+    let caseMatch = engine.resolve(
+        context: RouteContext(originalURL: URL(string: "https://www.figma.com/design/123/Test")!),
+        config: caseCfg,
+        installedBundleIDs: ["COM.FIGMA.DESKTOP"]
+    )
+    try t.expectEqual(caseMatch.destination, .app(bundleID: "com.figma.desktop"))
+    try t.expectEqual(caseMatch.finalURL.scheme, "figma")
+
+    // Custom non-native app overriding a built-in must NOT get native scheme rewritten
+    var customOverrideCfg = VaneConfig()
+    customOverrideCfg.primaryDestination = .browser(bundleID: "com.apple.Safari")
+    customOverrideCfg.builtInAppOverrides["figma"] = .app(bundleID: "com.example.MyFigmaWrapper")
+    let customOverride = engine.resolve(
+        context: RouteContext(originalURL: URL(string: "https://www.figma.com/design/123/Test")!),
+        config: customOverrideCfg,
+        installedBundleIDs: ["com.example.MyFigmaWrapper"]
+    )
+    try t.expectEqual(customOverride.destination, .app(bundleID: "com.example.MyFigmaWrapper"))
+    try t.expectEqual(customOverride.finalURL.scheme, "https")
+
+    // Non-hierarchical scheme spoofing blocked
+    let spoof = URL(string: "custom:foo?next=https://github.com/org/repo")!
+    try t.expect(!engine.matches(matcher: URLMatcher(kind: .urlPrefix, pattern: "github.com/"), url: spoof))
+
+    // Exact hostname must distinguish `www.`
+    let wwwMatcher = URLMatcher(kind: .hostname, pattern: "example.com")
+    try t.expect(engine.matches(matcher: wwwMatcher, url: URL(string: "https://example.com/a")!))
+    try t.expect(!engine.matches(matcher: wwwMatcher, url: URL(string: "https://www.example.com/a")!))
+
+    // cleanDomainToken strips :port/?query/#frag and rejects degenerate `*.`
+    let portMatcher = URLMatcher(kind: .domain, pattern: "example.com:8443/path?x=1#top")
+    try t.expect(engine.matches(matcher: portMatcher, url: URL(string: "https://sub.example.com/other")!))
+    try t.expect(!engine.matches(matcher: URLMatcher(kind: .domain, pattern: "*."), url: URL(string: "https://example.com")!))
+
+    // Empty-pattern matcher must not break sourceApps-only rule
+    let srcRule = RoutingRule(
+        name: "Slack Empty Matcher",
+        destination: .browser(bundleID: "com.google.Chrome"),
+        urlMatchers: [URLMatcher(kind: .domain, pattern: "   ")],
+        sourceApps: ["com.tinyspeck.slackmacgap"]
+    )
+    try t.expect(engine.matches(
+        rule: srcRule,
+        url: URL(string: "https://example.com")!,
+        context: RouteContext(originalURL: URL(string: "https://example.com")!, sourceAppBundleID: "com.tinyspeck.slackmacgap")
+    ))
+
+    // Zoom pwd percent-encoding & /s/, /w/, /my/ handling
+    let zoomEncoded = BuiltInAppsRegistry.rewriteURLForNativeApp(
+        URL(string: "https://us02web.zoom.us/J/123456?pwd=a%26b%3Dc")!,
+        appID: "zoom"
+    )
+    try t.expectEqual(zoomEncoded.scheme, "zoommtg")
+    let zoomItems = URLComponents(url: zoomEncoded, resolvingAgainstBaseURL: false)?.queryItems ?? []
+    try t.expectEqual(zoomItems.first(where: { $0.name == "pwd" })?.value, "a&b=c")
+    try t.expectEqual(zoomItems.first(where: { $0.name == "confno" })?.value, "123456")
+
+    // Spotify /intl-xx/ prefix handling
+    let spotifyIntl = BuiltInAppsRegistry.rewriteURLForNativeApp(
+        URL(string: "https://open.spotify.com/intl-en/track/4cOdK2wGLETKBW3PvgPWqT")!,
+        appID: "spotify"
+    )
+    try t.expectEqual(spotifyIntl.absoluteString, "spotify:track:4cOdK2wGLETKBW3PvgPWqT")
+
+    // Notion.site & root teams.microsoft.com/ skip blind rewrite; :443 stripped
+    let notionSite = URL(string: "https://team.notion.site/Public-Page")!
+    try t.expectEqual(BuiltInAppsRegistry.rewriteURLForNativeApp(notionSite, appID: "notion").scheme, "https")
+    let teamsRoot = URL(string: "https://teams.microsoft.com/")!
+    try t.expectEqual(BuiltInAppsRegistry.rewriteURLForNativeApp(teamsRoot, appID: "microsoft-teams").scheme, "https")
+    let figmaPort = URL(string: "https://www.figma.com:443/design/abc/Test")!
+    try t.expectEqual(BuiltInAppsRegistry.rewriteURLForNativeApp(figmaPort, appID: "figma").absoluteString, "figma://www.figma.com/design/abc/Test")
+}
+
+t.run("BrowserDiscovery regression: CLI injection rejection, [ProfileGroups], dedupe, initials, supportsProfiles, LibreWolf") {
+    // Reject leading-dash profileDirectory & non-HTTP URLs
+    try t.expectEqual(
+        BrowserDiscovery.launchArguments(
+            for: .browser(bundleID: "com.google.Chrome", profileDirectory: "--user-data-dir=/tmp/evil", isPrivate: false),
+            url: URL(string: "https://example.com")!
+        ),
+        []
+    )
+    try t.expectEqual(
+        BrowserDiscovery.launchArguments(
+            for: .browser(bundleID: "com.google.Chrome", profileDirectory: nil, isPrivate: true),
+            url: URL(string: "file:///etc/passwd")!
+        ),
+        []
+    )
+    try t.expectEqual(
+        BrowserDiscovery.launchArguments(
+            for: .browser(bundleID: "com.operasoftware.Opera", profileDirectory: nil, isPrivate: true),
+            url: URL(string: "https://example.com")!
+        ),
+        ["--private", "--", "https://example.com"]
+    )
+
+    // LibreWolf profile dir configured
+    try t.expectEqual(BrowserDiscovery.spec(for: "org.mozilla.librewolf")?.dataDirectoryRelativePath, "LibreWolf")
+
+    // Ignore [ProfileGroups] and deduplicate profile names
+    let ffIni = """
+    [ProfileGroups]
+    Name=ShouldBeIgnored
+    [Profile0]
+    Name=Work
+    Path=Profiles/a.Work
+    [Profile1]
+    Name=work
+    Path=Profiles/b.Work
+    [Profile2]
+    Name=Personal
+    Path=Profiles/c.Personal
+    """
+    let parsed = BrowserDiscovery.parseFirefoxProfilesIni(contents: ffIni, browserBundleID: "org.mozilla.firefox")
+    try t.expectEqual(parsed.map(\.displayName), ["Personal", "Work"])
+
+    // Initials edge cases
+    try t.expectEqual(BrowserProfileInfo(browserBundleID: "x", directory: "1", displayName: "  (Work)  Profile! ").initials, "WP")
+    try t.expectEqual(BrowserProfileInfo(browserBundleID: "x", directory: "2", displayName: "---").initials, "?")
+
+    // buildCatalog respects supportsProfiles
+    let noProfileBrowser = DiscoveredBrowser(
+        bundleID: "com.example.NoProf",
+        name: "NoProf",
+        appURL: URL(fileURLWithPath: "/Applications/NoProf.app"),
+        family: .other,
+        supportsProfiles: false,
+        supportsPrivateMode: false,
+        privateFlag: nil,
+        profiles: [
+            BrowserProfileInfo(browserBundleID: "com.example.NoProf", directory: "A", displayName: "A"),
+            BrowserProfileInfo(browserBundleID: "com.example.NoProf", directory: "B", displayName: "B")
+        ]
+    )
+    let catalog = BrowserDiscovery.buildCatalog(from: [noProfileBrowser])
+    try t.expectEqual(catalog.count, 1)
 }
 
 t.finish()
