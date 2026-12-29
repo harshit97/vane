@@ -10,6 +10,8 @@ final class ShownBrowsersSheetController: NSWindowController {
     private let onDone: () -> Void
 
     private var entries: [ShownBrowserEntry] = []
+    private var pendingCustomAppPaths: [String] = []
+    private var didPreviewCustomApp = false
     private let stackView = NSStackView()
     private let warningLabel = NSTextField(wrappingLabelWithString: "")
 
@@ -27,6 +29,7 @@ final class ShownBrowsersSheetController: NSWindowController {
         win.title = "Shown Browsers"
         super.init(window: win)
         entries = browserService.reconciledShownBrowsers(config: configStore.config)
+        pendingCustomAppPaths = configStore.config.customAppPaths
         buildUI()
         rebuildRows()
     }
@@ -65,6 +68,10 @@ final class ShownBrowsersSheetController: NSWindowController {
         let addAppBtn = SettingsUI.button(title: "+ Add App…") { [weak self] in
             self?.addCustomApp()
         }
+        let cancelBtn = SettingsUI.button(title: "Cancel") { [weak self] in
+            self?.cancelClicked()
+        }
+        cancelBtn.keyEquivalent = "\u{1b}"
         let doneBtn = SettingsUI.button(title: "Done") { [weak self] in
             self?.doneClicked()
         }
@@ -72,6 +79,7 @@ final class ShownBrowsersSheetController: NSWindowController {
 
         footer.addArrangedSubview(addAppBtn)
         footer.addArrangedSubview(NSView())
+        footer.addArrangedSubview(cancelBtn)
         footer.addArrangedSubview(doneBtn)
 
         content.addSubview(header)
@@ -106,9 +114,11 @@ final class ShownBrowsersSheetController: NSWindowController {
         }
 
         let catalogLookup = Dictionary(uniqueKeysWithValues: browserService.catalog.map { ($0.id, $0) })
+        let displayedIndices = entries.indices.filter { catalogLookup[entries[$0].id] != nil }
         let shortcutOptions = ["—"] + (UnicodeScalar("a").value...UnicodeScalar("z").value).compactMap { UnicodeScalar($0).map(String.init) }
 
-        for (idx, entry) in entries.enumerated() {
+        for (pos, idx) in displayedIndices.enumerated() {
+            let entry = entries[idx]
             guard let item = catalogLookup[entry.id] else { continue }
             let entryID = entry.id
 
@@ -154,12 +164,12 @@ final class ShownBrowsersSheetController: NSWindowController {
             let upBtn = SettingsUI.button(title: "↑", controlSize: .small) { [weak self] in
                 self?.moveEntry(id: entryID, offset: -1)
             }
-            upBtn.isEnabled = idx > 0
+            upBtn.isEnabled = pos > 0
 
             let downBtn = SettingsUI.button(title: "↓", controlSize: .small) { [weak self] in
                 self?.moveEntry(id: entryID, offset: 1)
             }
-            downBtn.isEnabled = idx < entries.count - 1
+            downBtn.isEnabled = pos < displayedIndices.count - 1
 
             row.addArrangedSubview(check)
             row.addArrangedSubview(iconView)
@@ -176,10 +186,12 @@ final class ShownBrowsersSheetController: NSWindowController {
     }
 
     private func moveEntry(id: String, offset: Int) {
-        guard let i = entries.firstIndex(where: { $0.id == id }) else { return }
-        let target = i + offset
-        guard target >= 0 && target < entries.count else { return }
-        entries.swapAt(i, target)
+        let catalogLookup = Dictionary(uniqueKeysWithValues: browserService.catalog.map { ($0.id, $0) })
+        let displayedIndices = entries.indices.filter { catalogLookup[entries[$0].id] != nil }
+        guard let pos = displayedIndices.firstIndex(where: { entries[$0].id == id }) else { return }
+        let targetPos = pos + offset
+        guard targetPos >= 0 && targetPos < displayedIndices.count else { return }
+        entries.swapAt(displayedIndices[pos], displayedIndices[targetPos])
         rebuildRows()
     }
 
@@ -214,15 +226,16 @@ final class ShownBrowsersSheetController: NSWindowController {
         panel.directoryURL = URL(fileURLWithPath: "/Applications")
         panel.beginSheetModal(for: win) { [weak self] resp in
             guard resp == .OK, let url = panel.url, let self else { return }
-            self.configStore.update { cfg in
-                if !cfg.customAppPaths.contains(url.path) {
-                    cfg.customAppPaths.append(url.path)
-                }
+            if !self.pendingCustomAppPaths.contains(url.path) {
+                self.pendingCustomAppPaths.append(url.path)
             }
-            self.browserService.refresh(customAppPaths: self.configStore.config.customAppPaths)
+            self.didPreviewCustomApp = true
+            self.browserService.refresh(customAppPaths: self.pendingCustomAppPaths)
 
             // Merge only newly discovered entries so unsaved toggles, shortcuts, and ordering are preserved.
-            let reconciled = self.browserService.reconciledShownBrowsers(config: self.configStore.config)
+            var previewConfig = self.configStore.config
+            previewConfig.customAppPaths = self.pendingCustomAppPaths
+            let reconciled = self.browserService.reconciledShownBrowsers(config: previewConfig)
             let existingIDs = Set(self.entries.map(\.id))
             for newEntry in reconciled where !existingIDs.contains(newEntry.id) {
                 self.entries.append(newEntry)
@@ -235,8 +248,20 @@ final class ShownBrowsersSheetController: NSWindowController {
         }
     }
 
+    private func cancelClicked() {
+        if didPreviewCustomApp {
+            browserService.refresh(customAppPaths: configStore.config.customAppPaths)
+        }
+        if let parent = window?.sheetParent, let win = window {
+            parent.endSheet(win, returnCode: .cancel)
+        } else {
+            close()
+        }
+    }
+
     private func doneClicked() {
         configStore.update { cfg in
+            cfg.customAppPaths = pendingCustomAppPaths
             cfg.shownBrowsers = entries
         }
         onDone()

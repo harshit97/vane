@@ -26,17 +26,17 @@ public struct URLCleaner: Sendable {
     matomo_content matomo_cid matomo_group matomo_placement at_medium at_campaign
     at_custom1 at_custom2 at_custom3 at_custom4 at_creation at_variant at_format
     at_general_placement at_detail_placement at_ptr_name at_link at_link_id
-    at_link_type at_link_origin at_campaign_type cmpid cid icid ncid ocmp
+    at_link_type at_link_origin at_campaign_type cmpid icid ncid ocmp
     sc_campaign sc_channel sc_content sc_medium sc_outcome sc_geo sc_country
     elqtrackid elqtrack elq elqaid elqat elqcampaignid sfmc_id sfmc_activityid
-    sfmc_sub jb mid et_rid et_cid spjobid spmailingid spreportid spuserid
+    sfmc_sub et_rid et_cid spjobid spmailingid spreportid spuserid
     stm_source stm_medium stm_campaign stm_term stm_content cm_mmc cm_mmca1
     cm_mmca2 cm_mmca3 cm_lm cm_sp cm_re wt.mc_id wt.mc_ev wt.srch wt.tsrc wt.z_ric
     intcmp int_cmp intcid int_source int_medium int_campaign ad_id adset_id
     campaign_id ad_name adset_name campaign_name clickid click_id aff_id
     affiliate_id aff_sub subid partner_id ref_src ref_url referrer source_caller
     __s __hssc __hstc __hsfp hsformtracking guccounter guce_referrer
-    guce_referrer_sig nb nb_sb_ss crid sprefix dib dib_tag pf_rd_r pf_rd_p pf_rd_m
+    guce_referrer_sig nb_sb_ss crid sprefix dib dib_tag pf_rd_r pf_rd_p pf_rd_m
     pf_rd_s pf_rd_t pf_rd_i pd_rd_r pd_rd_w pd_rd_wg pd_rd_i
     content-id ref_ sp_csd sp_atk sp_la ml_subscriber ml_subscriber_hash
     ck_subscriber_id bsft_clkid bsft_uid bsft_eid bsft_aaid bsft_ek bsft_lx
@@ -44,7 +44,7 @@ public struct URLCleaner: Sendable {
     ns_linkname ns_fee zanpid awc cjevent cjdata nr_email_referer trk_contact
     trk_msg trk_module trk_sid gdfms gdftrk gdffi _ke k_clickid ef_id s_kwcid
     al_applink_data app_clickref share_source share_medium
-    share_token __tn__ eid epa cft hc_ref fref ref_type rcid scid t_id vgo_ee
+    share_token __tn__ epa cft hc_ref fref ref_type rcid scid t_id vgo_ee
     wprov wt_mc xtor xtref y_b_m ysclid
     """
 
@@ -66,11 +66,11 @@ public struct URLCleaner: Sendable {
         ("twitter.com", ["s", "t", "cxt", "cn", "ref_src", "ref_url"]),
         ("spotify.com", ["si", "nd", "context", "pt", "dl_branch"]),
         ("tiktok.com", ["_r", "_t", "is_from_webapp", "sender_device", "sender_web_id", "u_code", "checksum", "sec_uid", "sec_user_id", "share_app_id", "share_item_id"]),
-        ("reddit.com", ["share_id", "rdt", "context", "ref", "ref_source", "st", "sh"]),
+        ("reddit.com", ["share_id", "rdt", "ref", "ref_source", "st", "sh"]),
         ("amazon.", ["ref", "tag", "qid", "sr", "keywords", "psc", "th", "smid", "linkcode", "linkid", "camp", "creative", "creativeasin", "ascsubtag", "hvadid", "hvpos", "hvnetw", "hvrand", "hvpone", "hvptwo", "hvqmt", "hvdev", "hvdvcmdl", "hvlocint", "hvlocphy", "hvtargid", "hydadcr"]),
-        ("substack.com", ["r", "triedredirect", "publication_id", "post_id", "isFreemail"]),
-        ("medium.com", ["source", "sk"]),
-        ("nytimes.com", ["smid", "unlocked_article_code", "searchresultposition"]),
+        ("substack.com", ["r", "triedredirect", "isFreemail"]),
+        ("medium.com", ["source"]),
+        ("nytimes.com", ["smid", "searchresultposition"]),
         ("aliexpress.com", ["spm", "algo_pvid", "algo_exp_id", "pdp_npi", "curpageLogUid", "utparam-url"]),
         ("ebay.com", ["_trkparms", "_trksid", "amdata", "hash", "epid", "var"]),
         ("bilibili.com", ["spm_id_from", "from_source", "vd_source", "share_source", "share_medium", "share_plat", "share_session_id", "share_tag", "bbid", "ts"])

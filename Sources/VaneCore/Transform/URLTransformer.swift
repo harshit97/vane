@@ -22,7 +22,8 @@ public final class URLTransformer: @unchecked Sendable {
 
     private var virtualMachine: JSVirtualMachine?
     private var idleReleaseWorkItem: DispatchWorkItem?
-    private var isWorkerBusy: Bool = false
+    private var inFlightCount: Int = 0
+    private var isWorkerWedged: Bool = false
 
     public let timeoutSeconds: TimeInterval
     public let idleTTLSeconds: TimeInterval
@@ -37,7 +38,9 @@ public final class URLTransformer: @unchecked Sendable {
         lock.lock()
         idleReleaseWorkItem?.cancel()
         idleReleaseWorkItem = nil
-        virtualMachine = nil
+        if inFlightCount == 0 {
+            virtualMachine = nil
+        }
         lock.unlock()
     }
 
@@ -50,7 +53,7 @@ public final class URLTransformer: @unchecked Sendable {
         let item = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.lock.lock()
-            if !self.isWorkerBusy {
+            if self.inFlightCount == 0 {
                 self.virtualMachine = nil
             }
             self.idleReleaseWorkItem = nil
@@ -69,30 +72,18 @@ public final class URLTransformer: @unchecked Sendable {
         let inputURLString = url.absoluteString
         let sourceApp = sourceAppBundleID
 
-        let vm: JSVirtualMachine
         lock.lock()
-        if isWorkerBusy {
+        if isWorkerWedged {
             lock.unlock()
             return TransformOutcome(
                 url: url,
                 changed: false,
-                errorMessage: "Transform worker is busy with a timed-out script"
+                errorMessage: "Transform timed out — restart Vane if a script entered an infinite loop"
             )
         }
-        isWorkerBusy = true
+        inFlightCount += 1
         idleReleaseWorkItem?.cancel()
         idleReleaseWorkItem = nil
-        if let existing = virtualMachine {
-            vm = existing
-        } else {
-            guard let created = JSVirtualMachine() else {
-                isWorkerBusy = false
-                lock.unlock()
-                return TransformOutcome(url: url, changed: false, errorMessage: "Failed to initialize JSVirtualMachine")
-            }
-            virtualMachine = created
-            vm = created
-        }
         lock.unlock()
 
         final class CallState: @unchecked Sendable {
@@ -105,30 +96,60 @@ public final class URLTransformer: @unchecked Sendable {
         let semaphore = DispatchSemaphore(value: 0)
 
         workerQueue.async { [weak self] in
-            let outcome = Self.evaluateIsolated(
-                virtualMachine: vm,
-                originalURL: url,
-                inputURLString: inputURLString,
-                script: trimmed,
-                sourceAppBundleID: sourceApp
-            )
+            guard let self else {
+                semaphore.signal()
+                return
+            }
 
-            let shouldReleaseVM: Bool
+            // Skip execution if the caller already timed out waiting in the queue
             state.lock.lock()
-            state.completedOutcome = outcome
-            shouldReleaseVM = state.timedOut
+            let alreadyTimedOut = state.timedOut
             state.lock.unlock()
 
-            if let self {
+            let outcome: TransformOutcome
+            if alreadyTimedOut {
+                outcome = TransformOutcome(url: url, changed: false, errorMessage: "Transform cancelled after timeout")
+            } else {
+                let vm: JSVirtualMachine?
                 self.lock.lock()
-                self.isWorkerBusy = false
-                if shouldReleaseVM {
-                    self.virtualMachine = nil
+                if let existing = self.virtualMachine {
+                    vm = existing
                 } else {
-                    self.scheduleIdleReleaseLocked()
+                    let created = JSVirtualMachine()
+                    self.virtualMachine = created
+                    vm = created
                 }
                 self.lock.unlock()
+
+                if let vm {
+                    outcome = Self.evaluateIsolated(
+                        virtualMachine: vm,
+                        originalURL: url,
+                        inputURLString: inputURLString,
+                        script: trimmed,
+                        sourceAppBundleID: sourceApp
+                    )
+                } else {
+                    outcome = TransformOutcome(url: url, changed: false, errorMessage: "Failed to initialize JSVirtualMachine")
+                }
             }
+
+            let wasTimedOut: Bool
+            state.lock.lock()
+            state.completedOutcome = outcome
+            wasTimedOut = state.timedOut
+            state.lock.unlock()
+
+            self.lock.lock()
+            self.inFlightCount = max(0, self.inFlightCount - 1)
+            // Self-heal if a slow (non-infinite) script eventually completed
+            self.isWorkerWedged = false
+            if wasTimedOut && self.inFlightCount == 0 {
+                self.virtualMachine = nil
+            } else if self.inFlightCount == 0 {
+                self.scheduleIdleReleaseLocked()
+            }
+            self.lock.unlock()
             semaphore.signal()
         }
 
@@ -144,7 +165,7 @@ public final class URLTransformer: @unchecked Sendable {
             }
 
             lock.lock()
-            virtualMachine = nil
+            isWorkerWedged = true
             idleReleaseWorkItem?.cancel()
             idleReleaseWorkItem = nil
             lock.unlock()
@@ -152,7 +173,7 @@ public final class URLTransformer: @unchecked Sendable {
             return TransformOutcome(
                 url: url,
                 changed: false,
-                errorMessage: "Transform script timed out after \(String(format: "%.2f", timeoutSeconds))s"
+                errorMessage: "Transform script timed out after \(String(format: "%.2f", timeoutSeconds))s — restart Vane if a script entered an infinite loop"
             )
         }
 
@@ -375,7 +396,7 @@ public final class URLTransformer: @unchecked Sendable {
             constructor(input) {
                 const m = String(input).match(/^([a-zA-Z][a-zA-Z0-9+.-]*):(?:\/\/([^\/?#]*))?([^?#]*)(?:\?([^#]*))?(?:#(.*))?$/);
                 if (!m) throw new TypeError('Invalid URL: ' + input);
-                this.protocol = m[1].toLowerCase() + ':';
+                this._protocol = m[1].toLowerCase() + ':';
                 this._hasAuthority = m[2] !== undefined;
                 const authority = m[2] || '';
                 const atIdx = authority.lastIndexOf('@');
@@ -398,9 +419,34 @@ public final class URLTransformer: @unchecked Sendable {
                 const parsed = _parseHostPort(hostPort);
                 this.hostname = parsed.hostname;
                 this.port = parsed.port;
-                this.pathname = m[3] || (this._hasAuthority ? '/' : '');
+                this._pathname = m[3] || (this._hasAuthority ? '/' : '');
                 this._searchParams = new URLSearchParams(m[4] !== undefined ? m[4] : '');
-                this.hash = m[5] !== undefined ? '#' + m[5] : '';
+                this._hash = m[5] !== undefined && m[5].length > 0 ? '#' + m[5] : '';
+            }
+            get protocol() { return this._protocol; }
+            set protocol(v) {
+                const raw = String(v).trim().replace(/:$/, '');
+                if (/^[a-zA-Z][a-zA-Z0-9+.-]*$/.test(raw)) {
+                    this._protocol = raw.toLowerCase() + ':';
+                }
+            }
+            get pathname() { return this._pathname; }
+            set pathname(v) {
+                const s = String(v ?? '');
+                if (this._hasAuthority) {
+                    this._pathname = s.length === 0 ? '/' : (s.startsWith('/') ? s : '/' + s);
+                } else {
+                    this._pathname = s;
+                }
+            }
+            get hash() { return this._hash; }
+            set hash(v) {
+                const s = String(v ?? '');
+                if (s === '' || s === '#') {
+                    this._hash = '';
+                } else {
+                    this._hash = s.startsWith('#') ? s : '#' + s;
+                }
             }
             get host() { return this.port ? this.hostname + ':' + this.port : this.hostname; }
             set host(v) {
@@ -425,15 +471,15 @@ public final class URLTransformer: @unchecked Sendable {
             }
             set href(v) {
                 const next = new URL(v);
-                this.protocol = next.protocol;
+                this._protocol = next._protocol;
                 this._hasAuthority = next._hasAuthority;
                 this.username = next.username;
                 this.password = next.password;
                 this.hostname = next.hostname;
                 this.port = next.port;
-                this.pathname = next.pathname;
+                this._pathname = next._pathname;
                 this._searchParams = next._searchParams;
-                this.hash = next.hash;
+                this._hash = next._hash;
             }
             toString() { return this.href; }
         }

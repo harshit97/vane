@@ -1,5 +1,7 @@
+import CoreGraphics
 import Foundation
 import VaneCore
+import Vision
 
 // Zero-Xcode Swift test runner (runs cleanly with Apple Command Line Tools alone).
 final class MiniTestRunner {
@@ -287,7 +289,7 @@ t.run("Chromium & Firefox profile parsing + launch arguments") {
             for: .browser(bundleID: "org.mozilla.firefox", profileDirectory: nil, isPrivate: true),
             url: URL(string: "https://example.com")!
         ),
-        ["-private-window", "--", "https://example.com"]
+        ["-private-window", "https://example.com"]
     )
 }
 
@@ -854,18 +856,65 @@ t.run("URLTransformer hardening: opaque scheme, lone %, userinfo, IPv6, searchPa
     try t.expect(check.errorMessage == nil)
     try t.expectEqual(check.url.path, "/clean")
 
-    // Infinite loop watchdog returns timeout error safely without hanging
-    let hangTransformer = URLTransformer(timeoutSeconds: 0.15, idleTTLSeconds: 0)
+    // Bounded busy-wait verifies timeout rejection AND clean self-healing recovery without leaking a spinning thread
+    let hangTransformer = URLTransformer(timeoutSeconds: 0.05, idleTTLSeconds: 0)
     let start = DispatchTime.now().uptimeNanoseconds
     let timedOut = hangTransformer.transform(
         url: URL(string: "https://example.com/")!,
-        script: "while (true) {}"
+        script: "const end = Date.now() + 250; while (Date.now() < end) {}"
     )
     let elapsedMs = (DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
-    try t.expect(timedOut.errorMessage != nil, "Expected timeout error for infinite loop")
+    try t.expect(timedOut.errorMessage != nil, "Expected timeout error for slow script")
     try t.expect(!timedOut.changed)
-    try t.expect(elapsedMs < 2_000, "Timeout took too long: \(elapsedMs) ms")
+    try t.expect(elapsedMs < 1_000, "Timeout took too long: \(elapsedMs) ms")
+    // Immediately while wedged, a second call fails fast
+    let whileWedged = hangTransformer.transform(
+        url: URL(string: "https://example.com/")!,
+        script: "$.url.pathname = '/fast';"
+    )
+    try t.expect(whileWedged.errorMessage != nil, "Expected wedged error while slow script still runs")
+    // Wait for bounded script to complete, then verify automatic self-healing
+    Thread.sleep(forTimeInterval: 0.35)
+    let recovered = hangTransformer.transform(
+        url: URL(string: "https://example.com/")!,
+        script: "$.url.pathname = '/healed';"
+    )
+    try t.expect(recovered.errorMessage == nil, "Expected self-heal after slow script finished: \(recovered.errorMessage ?? "")")
+    try t.expectEqual(recovered.url.path, "/healed")
     hangTransformer.releaseIfUnused()
+
+    // WHATWG URL setter normalization (pathname, hash, protocol, search)
+    let norm = transformer.transform(
+        url: URL(string: "https://example.com/old")!,
+        script: """
+        $.url.protocol = 'http';
+        $.url.pathname = 'docs/guide';
+        $.url.search = 'k=v';
+        $.url.hash = 'section';
+        """
+    )
+    try t.expect(norm.errorMessage == nil, "Unexpected norm error: \(norm.errorMessage ?? "")")
+    try t.expectEqual(norm.url.absoluteString, "http://example.com/docs/guide?k=v#section")
+
+    // Normal concurrent calls serialize cleanly without false "timed-out script" errors
+    let concLock = NSLock()
+    var concErrors: [String] = []
+    DispatchQueue.concurrentPerform(iterations: 6) { idx in
+        let res = transformer.transform(
+            url: URL(string: "https://example.com/start")!,
+            script: "$.url.pathname = '/worker-\(idx)';"
+        )
+        if let err = res.errorMessage {
+            concLock.lock()
+            concErrors.append(err)
+            concLock.unlock()
+        } else if res.url.path != "/worker-\(idx)" {
+            concLock.lock()
+            concErrors.append("wrong path \(res.url.path)")
+            concLock.unlock()
+        }
+    }
+    try t.expectEqual(concErrors, [], "Concurrent transforms failed: \(concErrors)")
 }
 
 t.run("BrowserDiscovery.launchArguments with url: nil and Safari/WebKit forceNewWindow") {
@@ -918,14 +967,196 @@ t.run("BrowserDiscovery.launchArguments with url: nil and Safari/WebKit forceNew
         ),
         ["--new-window"]
     )
+    // Gecko -new-window and -private-window MUST pass URL directly (no `--`) so handleFlagWithParam binds it
     try t.expectEqual(
         BrowserDiscovery.launchArguments(
             for: .browser(bundleID: "org.mozilla.firefox", profileDirectory: nil, isPrivate: false),
             url: URL(string: "https://example.com")!,
             forceNewWindow: true
         ),
-        ["-new-window", "--", "https://example.com"]
+        ["-new-window", "https://example.com"]
     )
+    try t.expectEqual(
+        BrowserDiscovery.launchArguments(
+            for: .browser(bundleID: "org.mozilla.firefox", profileDirectory: "Work", isPrivate: true),
+            url: URL(string: "https://example.com")!
+        ),
+        ["-P", "Work", "-private-window", "https://example.com"]
+    )
+    // Chromium still uses `--` before URL
+    try t.expectEqual(
+        BrowserDiscovery.launchArguments(
+            for: .browser(bundleID: "com.google.Chrome", profileDirectory: "Profile 1", isPrivate: true),
+            url: URL(string: "https://example.com")!
+        ),
+        ["--profile-directory=Profile 1", "--incognito", "--", "https://example.com"]
+    )
+}
+
+t.run("URLCleaner preserves functional params (Calendar eid, Maps cid, NYT gift, Medium friend, Reddit context, Substack)") {
+    let cases: [(String, String)] = [
+        (
+            "https://calendar.google.com/calendar/event?eid=YWJjMTIz&utm_source=email",
+            "https://calendar.google.com/calendar/event?eid=YWJjMTIz"
+        ),
+        (
+            "https://maps.google.com/?cid=123456789&fbclid=xyz",
+            "https://maps.google.com/?cid=123456789"
+        ),
+        (
+            "https://www.nytimes.com/2026/01/01/tech/story.html?unlocked_article_code=1.abc.def&smid=url-share",
+            "https://www.nytimes.com/2026/01/01/tech/story.html?unlocked_article_code=1.abc.def"
+        ),
+        (
+            "https://medium.com/@author/post-123?sk=friendtoken&source=friends_link",
+            "https://medium.com/@author/post-123?sk=friendtoken"
+        ),
+        (
+            "https://www.reddit.com/r/swift/comments/abc/title/def/?context=3&share_id=xyz",
+            "https://www.reddit.com/r/swift/comments/abc/title/def/?context=3"
+        ),
+        (
+            "https://open.substack.com/pub/example/p/hello?publication_id=42&post_id=99&r=track",
+            "https://open.substack.com/pub/example/p/hello?publication_id=42&post_id=99"
+        )
+    ]
+    for (input, expected) in cases {
+        let cleaned = URLCleaner.stripTrackingParameters(URL(string: input)!)
+        try t.expectEqual(cleaned.absoluteString, expected, "Failed for \(input)")
+    }
+}
+
+t.run("AdvancedConfig legacy expandRedirectsAndShortURLs migration") {
+    let dec = JSONDecoder()
+    // Default legacy true (no custom shorteners) -> offline true, online false
+    let d1 = try dec.decode(AdvancedConfig.self, from: Data(#"{"expandRedirectsAndShortURLs":true}"#.utf8))
+    try t.expectEqual(d1.unwrapRedirectsOffline, true)
+    try t.expectEqual(d1.expandShortURLsOnline, false)
+
+    // Explicit legacy false -> both false
+    let d2 = try dec.decode(AdvancedConfig.self, from: Data(#"{"expandRedirectsAndShortURLs":false}"#.utf8))
+    try t.expectEqual(d2.unwrapRedirectsOffline, false)
+    try t.expectEqual(d2.expandShortURLsOnline, false)
+
+    // Legacy true + custom shorteners -> both true
+    let d3 = try dec.decode(AdvancedConfig.self, from: Data(#"{"expandRedirectsAndShortURLs":true,"customShortenerDomains":["go.corp"]}"#.utf8))
+    try t.expectEqual(d3.unwrapRedirectsOffline, true)
+    try t.expectEqual(d3.expandShortURLsOnline, true)
+
+    // Re-encoding must NOT emit legacy key
+    let encoded = String(data: try JSONEncoder().encode(d1), encoding: .utf8)!
+    try t.expect(!encoded.contains("expandRedirectsAndShortURLs"))
+    try t.expect(encoded.contains("unwrapRedirectsOffline"))
+    try t.expect(encoded.contains("expandShortURLsOnline"))
+}
+
+t.run("Built-in app browser override applies even when clicked from native desktop app") {
+    let engine = RuleEngine()
+    var cfg = VaneConfig()
+    cfg.builtInAppOverrides["figma"] = .browser(bundleID: "com.google.Chrome", profileDirectory: "Profile 1", isPrivate: false)
+
+    let fromFigmaToBrowser = engine.resolve(
+        context: RouteContext(
+            originalURL: URL(string: "https://www.figma.com/design/abc/Spec")!,
+            sourceAppBundleID: "com.figma.Desktop"
+        ),
+        config: cfg
+    )
+    try t.expectEqual(
+        fromFigmaToBrowser.destination,
+        .browser(bundleID: "com.google.Chrome", profileDirectory: "Profile 1", isPrivate: false)
+    )
+
+    // Native app override still skips to prevent loop back to Figma
+    cfg.builtInAppOverrides["figma"] = .app(bundleID: "com.figma.Desktop")
+    cfg.primaryDestination = .browser(bundleID: "com.apple.Safari", profileDirectory: nil, isPrivate: false)
+    let fromFigmaToNative = engine.resolve(
+        context: RouteContext(
+            originalURL: URL(string: "https://www.figma.com/design/abc/Spec")!,
+            sourceAppBundleID: "com.figma.Desktop"
+        ),
+        config: cfg,
+        installedBundleIDs: ["com.figma.Desktop"]
+    )
+    try t.expectEqual(fromFigmaToNative.destination, cfg.primaryDestination)
+}
+
+t.run("ConfigStore live reload catches in-place truncate+write edits") {
+    let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("vane-cfg-inplace-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tmpDir) }
+    let cfgURL = tmpDir.appendingPathComponent("config.json")
+
+    let store = ConfigStore(configURL: cfgURL)
+    store.save(VaneConfig())
+    let sem = DispatchSemaphore(value: 0)
+    var reloadedFlag = false
+    store.onReload = { cfg in
+        if cfg.advanced.storeHistory {
+            reloadedFlag = true
+            sem.signal()
+        }
+    }
+    store.startWatching()
+    defer { store.stopWatching() }
+
+    // Perform an IN-PLACE truncate+write (same inode, not atomic rename)
+    var updated = VaneConfig()
+    updated.advanced.storeHistory = true
+    let data = try JSONEncoder().encode(updated)
+    let fh = try FileHandle(forWritingTo: cfgURL)
+    try fh.truncate(atOffset: 0)
+    try fh.write(contentsOf: data)
+    try fh.close()
+
+    let res = sem.wait(timeout: .now() + 2.0)
+    try t.expect(res == .success && reloadedFlag, "Expected kqueue file watcher to catch in-place edit")
+}
+
+t.run("QRCodeGenerator Vision barcode round-trip decode (V1, V4, V10, UTF-8)") {
+    let payloads = [
+        "https://x.co",
+        "https://github.com/harshit97/vane?tab=readme",
+        "https://example.com/path/" + String(repeating: "a", count: 220),
+        "https://example.com/café/🚀"
+    ]
+    for payload in payloads {
+        guard let matrix = QRCodeGenerator.generate(payload, errorCorrection: .medium) else {
+            throw MiniTestRunner.TestFailure(message: "Failed to encode QR for \(payload)")
+        }
+        let scale = 6
+        let dim = matrix.totalSize * scale
+        let colorSpace = CGColorSpaceCreateDeviceGray()
+        guard let ctx = CGContext(
+            data: nil,
+            width: dim,
+            height: dim,
+            bitsPerComponent: 8,
+            bytesPerRow: dim,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.none.rawValue
+        ) else {
+            throw MiniTestRunner.TestFailure(message: "Failed to create CGContext")
+        }
+        ctx.setFillColor(gray: 1.0, alpha: 1.0)
+        ctx.fill(CGRect(x: 0, y: 0, width: dim, height: dim))
+        ctx.setFillColor(gray: 0.0, alpha: 1.0)
+        for r in 0..<matrix.totalSize {
+            for c in 0..<matrix.totalSize where matrix.isDark(paddedRow: r, paddedCol: c) {
+                let y = dim - (r + 1) * scale
+                ctx.fill(CGRect(x: c * scale, y: y, width: scale, height: scale))
+            }
+        }
+        guard let cgImage = ctx.makeImage() else {
+            throw MiniTestRunner.TestFailure(message: "Failed to create CGImage")
+        }
+        let request = VNDetectBarcodesRequest()
+        request.symbologies = [.qr]
+        let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+        try handler.perform([request])
+        let decoded = request.results?.first?.payloadStringValue
+        try t.expectEqual(decoded, payload, "Vision QR round-trip mismatch")
+    }
 }
 
 t.run("RegexCache LRU eviction & BuiltInAppsRegistry indexed lookup") {

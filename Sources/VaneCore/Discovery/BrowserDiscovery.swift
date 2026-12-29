@@ -378,8 +378,11 @@ public enum BrowserDiscovery {
         }
 
         if let url {
-            // Prevent positional URL from ever being parsed as a CLI flag
-            if spec?.family == .chromium || spec?.family == .opera || spec?.family == .gecko {
+            // Prevent positional URL from ever being parsed as a CLI flag.
+            // Note: Gecko's `-private-window` / `-new-window` expect the URL as their
+            // immediate parameter (`handleFlagWithParam`), so inserting `--` breaks them;
+            // `isValidLaunchURL` already enforces http(s) and rejects leading `-`.
+            if spec?.family == .chromium || spec?.family == .opera {
                 args.append("--")
             }
             args.append(url.absoluteString)

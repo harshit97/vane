@@ -8,7 +8,6 @@ public struct RouteContext: Sendable {
     public let isFnPressed: Bool
     public let isOptionPressed: Bool
     public let isAirDrop: Bool
-    public let isFromBrowserExtension: Bool
     public let isScreenLocked: Bool
     public let selfBundleID: String
 
@@ -18,7 +17,6 @@ public struct RouteContext: Sendable {
         isFnPressed: Bool = false,
         isOptionPressed: Bool = false,
         isAirDrop: Bool = false,
-        isFromBrowserExtension: Bool = false,
         isScreenLocked: Bool = false,
         selfBundleID: String = "dev.harshit.vane"
     ) {
@@ -27,7 +25,6 @@ public struct RouteContext: Sendable {
         self.isFnPressed = isFnPressed
         self.isOptionPressed = isOptionPressed
         self.isAirDrop = isAirDrop
-        self.isFromBrowserExtension = isFromBrowserExtension
         self.isScreenLocked = isScreenLocked
         self.selfBundleID = selfBundleID
     }
@@ -304,7 +301,7 @@ public final class RuleEngine: @unchecked Sendable {
         }
 
         // 1. Offline redirect unwrapping
-        if config.advanced.expandRedirectsAndShortURLs {
+        if config.advanced.unwrapRedirectsOffline {
             let unwrapped = URLCleaner.unwrapRedirects(workingURL)
             if unwrapped != workingURL {
                 trace.append("Unwrapped redirect -> \(unwrapped.absoluteString)")
@@ -410,19 +407,13 @@ public final class RuleEngine: @unchecked Sendable {
             )
         }
 
-        // 4. Browser extension force-prompt override
-        if context.isFromBrowserExtension && config.advanced.forcePromptFromExtension && !context.isOptionPressed {
-            trace.append("Browser extension requested prompt")
-            return finalize(url: workingURL, destination: .prompt, ruleName: "Browser Extension Prompt")
-        }
-
-        // 5. Fn key -> Alternative browser override
+        // 4. Fn key -> Alternative browser override
         if context.isFnPressed {
             trace.append("Fn key held -> Alternative destination (\(config.alternativeDestination.idKey))")
             return finalize(url: workingURL, destination: config.alternativeDestination, ruleName: "Alternative Browser (Fn)")
         }
 
-        // 6. Rules configured to run BEFORE built-in Apps
+        // 5. Rules configured to run BEFORE built-in Apps
         if let matched = matchRules(
             config.rules.filter { $0.runOrder == .beforeBuiltInApps },
             url: workingURL,
@@ -431,20 +422,23 @@ public final class RuleEngine: @unchecked Sendable {
             return resolveMatchedRule(matched, phase: "before built-in")
         }
 
-        // 7. Built-in Apps overrides
+        // 6. Built-in Apps overrides
         if !config.builtInAppOverrides.isEmpty {
             for appDef in BuiltInAppsRegistry.candidateDefinitions(for: workingURL) {
                 guard let overrideDest = config.builtInAppOverrides[appDef.id],
                       appDef.matches(url: workingURL) else {
                     continue
                 }
-                // Prevent loop back to the sending desktop app (e.g., Figma/Figma Beta)
-                if let src = context.sourceAppBundleID?.lowercased(),
-                   appDef.candidateBundleIDs.contains(where: { $0.lowercased() == src }) {
-                    trace.append("Built-in app '\(appDef.name)' skipped (link originated from \(src))")
-                    continue
-                }
                 if case .app(let targetID) = overrideDest {
+                    // Prevent loop back to the sending desktop app (e.g., Figma/Figma Beta)
+                    // while still honoring overrides that route to a browser or different app.
+                    if let src = context.sourceAppBundleID?.lowercased(),
+                       targetID.lowercased() == src ||
+                       (appDef.candidateBundleIDs.contains(where: { $0.lowercased() == src }) &&
+                        appDef.candidateBundleIDs.contains(where: { $0.lowercased() == targetID.lowercased() })) {
+                        trace.append("Built-in app '\(appDef.name)' skipped (link originated from \(src))")
+                        continue
+                    }
                     if !normalizedInstalled.isEmpty && !normalizedInstalled.contains(targetID.lowercased()) {
                         trace.append("Built-in app '\(appDef.name)' target \(targetID) not installed; continuing")
                         continue

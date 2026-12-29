@@ -478,47 +478,64 @@ public struct GlobalHotkeysConfig: Codable, Hashable, Sendable {
 }
 
 public struct AdvancedConfig: Codable, Hashable, Sendable {
-    public var expandRedirectsAndShortURLs: Bool
+    public var unwrapRedirectsOffline: Bool
+    public var expandShortURLsOnline: Bool
     public var customShortenerDomains: [String]
     public var globalTransformEnabled: Bool
     public var globalTransformScript: String
     public var storeHistory: Bool
-    public var forcePromptFromExtension: Bool
     public var hotkeys: GlobalHotkeysConfig
 
     public init(
-        expandRedirectsAndShortURLs: Bool = true,
+        unwrapRedirectsOffline: Bool = true,
+        expandShortURLsOnline: Bool = false,
         customShortenerDomains: [String] = [],
         globalTransformEnabled: Bool = false,
         globalTransformScript: String = "",
         storeHistory: Bool = false,
-        forcePromptFromExtension: Bool = true,
         hotkeys: GlobalHotkeysConfig = GlobalHotkeysConfig()
     ) {
-        self.expandRedirectsAndShortURLs = expandRedirectsAndShortURLs
+        self.unwrapRedirectsOffline = unwrapRedirectsOffline
+        self.expandShortURLsOnline = expandShortURLsOnline
         self.customShortenerDomains = customShortenerDomains
         self.globalTransformEnabled = globalTransformEnabled
         self.globalTransformScript = globalTransformScript
         self.storeHistory = storeHistory
-        self.forcePromptFromExtension = forcePromptFromExtension
         self.hotkeys = hotkeys
     }
 
     private enum CodingKeys: String, CodingKey {
-        case expandRedirectsAndShortURLs, customShortenerDomains, globalTransformEnabled
-        case globalTransformScript, storeHistory, forcePromptFromExtension, hotkeys
+        case unwrapRedirectsOffline, expandShortURLsOnline
+        case expandRedirectsAndShortURLs // decode-only legacy key
+        case customShortenerDomains, globalTransformEnabled
+        case globalTransformScript, storeHistory, hotkeys
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let d = AdvancedConfig()
-        self.expandRedirectsAndShortURLs = try c.decodeIfPresent(Bool.self, forKey: .expandRedirectsAndShortURLs) ?? d.expandRedirectsAndShortURLs
+        let legacyExpand = try c.decodeIfPresent(Bool.self, forKey: .expandRedirectsAndShortURLs)
         self.customShortenerDomains = try c.decodeIfPresent([String].self, forKey: .customShortenerDomains) ?? d.customShortenerDomains
+        self.unwrapRedirectsOffline = try c.decodeIfPresent(Bool.self, forKey: .unwrapRedirectsOffline)
+            ?? legacyExpand
+            ?? d.unwrapRedirectsOffline
+        self.expandShortURLsOnline = try c.decodeIfPresent(Bool.self, forKey: .expandShortURLsOnline)
+            ?? (!self.customShortenerDomains.isEmpty ? (legacyExpand ?? false) : d.expandShortURLsOnline)
         self.globalTransformEnabled = try c.decodeIfPresent(Bool.self, forKey: .globalTransformEnabled) ?? d.globalTransformEnabled
         self.globalTransformScript = try c.decodeIfPresent(String.self, forKey: .globalTransformScript) ?? d.globalTransformScript
         self.storeHistory = try c.decodeIfPresent(Bool.self, forKey: .storeHistory) ?? d.storeHistory
-        self.forcePromptFromExtension = try c.decodeIfPresent(Bool.self, forKey: .forcePromptFromExtension) ?? d.forcePromptFromExtension
         self.hotkeys = try c.decodeIfPresent(GlobalHotkeysConfig.self, forKey: .hotkeys) ?? d.hotkeys
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(unwrapRedirectsOffline, forKey: .unwrapRedirectsOffline)
+        try c.encode(expandShortURLsOnline, forKey: .expandShortURLsOnline)
+        try c.encode(customShortenerDomains, forKey: .customShortenerDomains)
+        try c.encode(globalTransformEnabled, forKey: .globalTransformEnabled)
+        try c.encode(globalTransformScript, forKey: .globalTransformScript)
+        try c.encode(storeHistory, forKey: .storeHistory)
+        try c.encode(hotkeys, forKey: .hotkeys)
     }
 }
 

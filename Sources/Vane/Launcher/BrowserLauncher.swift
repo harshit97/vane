@@ -52,6 +52,22 @@ public final class BrowserLauncher {
         case .browser(let bundleID, let profileDir, _):
             guard let appURL = browserService.appURL(for: bundleID) else {
                 NSLog("Vane could not locate browser for bundle ID %@", bundleID)
+                if let scheme = url.scheme?.lowercased(),
+                   (scheme == "http" || scheme == "https"),
+                   let fallbackURL = browserService.fallbackBrowserAppURL() {
+                    let cfg = NSWorkspace.OpenConfiguration()
+                    cfg.activates = !openInBackground
+                    NSWorkspace.shared.open([url], withApplicationAt: fallbackURL, configuration: cfg)
+                }
+                return
+            }
+
+            // mailto: cannot be passed reliably via Chromium/Gecko profile or private CLI flags;
+            // hand it straight to the chosen app via NSWorkspace so it is never dropped.
+            if url.scheme?.lowercased() == "mailto" {
+                let cfg = NSWorkspace.OpenConfiguration()
+                cfg.activates = !openInBackground
+                NSWorkspace.shared.open([url], withApplicationAt: appURL, configuration: cfg)
                 return
             }
 

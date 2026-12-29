@@ -176,13 +176,13 @@ public final class BrowserService {
         )
     }
 
-    /// Reconciles config.shownBrowsers with the discovered catalog, preserving user order & shortcuts.
+    /// Reconciles config.shownBrowsers with the discovered catalog, preserving user order,
+    /// shortcuts, and temporarily absent/uninstalled entries (so syncing or browser updates never lose config).
     public func reconciledShownBrowsers(config: VaneConfig) -> [ShownBrowserEntry] {
-        var result = config.shownBrowsers.filter { entry in
-            catalogByDestination[entry.destination] != nil
-        }
+        var result = config.shownBrowsers
         let existingIDs = Set(result.map(\.id))
-        let isFresh = result.isEmpty
+        let hasInstalledEntries = result.contains { catalogByDestination[$0.destination] != nil }
+        let isFresh = !hasInstalledEntries
 
         for item in catalog where !existingIDs.contains(item.id) {
             // On first run, auto-enable recognized real browsers (non-private, base entry);

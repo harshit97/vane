@@ -7,10 +7,12 @@ public final class ConfigStore: @unchecked Sendable {
     private var _config: VaneConfig
     private var _lastLoadError: String?
     private var lastKnownData: Data?
+    private var dirMonitorSource: DispatchSourceFileSystemObject?
     private var fileMonitorSource: DispatchSourceFileSystemObject?
-    private var monitoredFD: Int32 = -1
+    private var monitoredFileInode: UInt64 = 0
     private var pendingReloadWorkItem: DispatchWorkItem?
-    private var pendingNeedsRearm: Bool = false
+    private var pendingNeedsDirRearm: Bool = false
+    private var pendingNeedsFileRearm: Bool = false
     private var isWatching: Bool = false
     private var _onReload: ((VaneConfig) -> Void)?
     private var _onError: ((String) -> Void)?
@@ -186,16 +188,26 @@ public final class ConfigStore: @unchecked Sendable {
         replace(decoded)
     }
 
-    /// Watches parent directory via kqueue (zero polling, 0% CPU) for external edits to config.json.
+    /// Watches both parent directory (atomic renames/creates) and config.json itself
+    /// (in-place truncate+write) via kqueue (zero polling, 0% CPU).
     public func startWatching() {
-        lock.lock()
-        isWatching = true
-        lock.unlock()
-        armDirectoryWatcher()
+        ioQueue.sync {
+            lock.lock()
+            isWatching = true
+            lock.unlock()
+            armDirectoryWatcher()
+            armFileWatcher()
+        }
+    }
+
+    private func currentConfigInode() -> UInt64 {
+        var st = stat()
+        guard stat(configURL.path, &st) == 0 else { return 0 }
+        return st.st_ino
     }
 
     private func armDirectoryWatcher() {
-        stopWatcherSourceOnly()
+        stopDirectoryWatcherOnly()
         let dir = configURL.deletingLastPathComponent()
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let fd = open(dir.path, O_EVTONLY)
@@ -209,11 +221,8 @@ public final class ConfigStore: @unchecked Sendable {
         source.setEventHandler { [weak self, weak source] in
             guard let self, let source else { return }
             let flags = source.data
-            if flags.contains(.delete) || flags.contains(.revoke) || flags.contains(.rename) {
-                self.scheduleReloadCheck(rearmWatcher: true)
-            } else {
-                self.scheduleReloadCheck(rearmWatcher: false)
-            }
+            let rearmDir = flags.contains(.delete) || flags.contains(.revoke) || flags.contains(.rename)
+            self.scheduleReloadCheck(rearmDir: rearmDir, rearmFile: true)
         }
         source.setCancelHandler { [fd] in
             close(fd)
@@ -223,12 +232,59 @@ public final class ConfigStore: @unchecked Sendable {
         guard isWatching else {
             lock.unlock()
             source.cancel()
+            source.resume()
             return
         }
-        monitoredFD = fd
+        let displaced = dirMonitorSource
+        dirMonitorSource = source
+        lock.unlock()
+
+        displaced?.cancel()
+        source.resume()
+    }
+
+    private func armFileWatcher() {
+        let inode = currentConfigInode()
+        lock.lock()
+        if inode != 0, fileMonitorSource != nil, monitoredFileInode == inode {
+            lock.unlock()
+            return
+        }
+        lock.unlock()
+
+        stopFileWatcherOnly()
+        guard inode != 0 else { return }
+        let fd = open(configURL.path, O_EVTONLY)
+        guard fd >= 0 else { return }
+
+        let source = DispatchSource.makeFileSystemObjectSource(
+            fileDescriptor: fd,
+            eventMask: [.write, .extend, .attrib, .delete, .rename, .revoke],
+            queue: ioQueue
+        )
+        source.setEventHandler { [weak self, weak source] in
+            guard let self, let source else { return }
+            let flags = source.data
+            let rearmFile = flags.contains(.delete) || flags.contains(.rename) || flags.contains(.revoke)
+            self.scheduleReloadCheck(rearmDir: false, rearmFile: rearmFile)
+        }
+        source.setCancelHandler { [fd] in
+            close(fd)
+        }
+
+        lock.lock()
+        guard isWatching else {
+            lock.unlock()
+            source.cancel()
+            source.resume()
+            return
+        }
+        let displaced = fileMonitorSource
+        monitoredFileInode = inode
         fileMonitorSource = source
         lock.unlock()
 
+        displaced?.cancel()
         source.resume()
     }
 
@@ -237,35 +293,53 @@ public final class ConfigStore: @unchecked Sendable {
         isWatching = false
         pendingReloadWorkItem?.cancel()
         pendingReloadWorkItem = nil
-        pendingNeedsRearm = false
-        let source = fileMonitorSource
+        pendingNeedsDirRearm = false
+        pendingNeedsFileRearm = false
+        let dirSource = dirMonitorSource
+        let fileSource = fileMonitorSource
+        dirMonitorSource = nil
         fileMonitorSource = nil
-        monitoredFD = -1
+        monitoredFileInode = 0
+        lock.unlock()
+        dirSource?.cancel()
+        fileSource?.cancel()
+    }
+
+    private func stopDirectoryWatcherOnly() {
+        lock.lock()
+        let source = dirMonitorSource
+        dirMonitorSource = nil
         lock.unlock()
         source?.cancel()
     }
 
-    private func stopWatcherSourceOnly() {
+    private func stopFileWatcherOnly() {
         lock.lock()
         let source = fileMonitorSource
         fileMonitorSource = nil
-        monitoredFD = -1
+        monitoredFileInode = 0
         lock.unlock()
         source?.cancel()
     }
 
-    private func scheduleReloadCheck(rearmWatcher: Bool) {
+    private func scheduleReloadCheck(rearmDir: Bool, rearmFile: Bool) {
         lock.lock()
-        pendingNeedsRearm = pendingNeedsRearm || rearmWatcher
+        pendingNeedsDirRearm = pendingNeedsDirRearm || rearmDir
+        pendingNeedsFileRearm = pendingNeedsFileRearm || rearmFile
         pendingReloadWorkItem?.cancel()
         let item = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.lock.lock()
-            let shouldRearm = self.isWatching && self.pendingNeedsRearm
-            self.pendingNeedsRearm = false
+            let shouldRearmDir = self.isWatching && self.pendingNeedsDirRearm
+            let shouldRearmFile = self.isWatching && self.pendingNeedsFileRearm
+            self.pendingNeedsDirRearm = false
+            self.pendingNeedsFileRearm = false
             self.lock.unlock()
-            if shouldRearm {
+            if shouldRearmDir {
                 self.armDirectoryWatcher()
+            }
+            if shouldRearmFile {
+                self.armFileWatcher()
             }
             self.handleDirectoryChange()
         }

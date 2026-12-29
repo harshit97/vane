@@ -117,6 +117,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.openClipboardURL(useAlternative: true)
             }
         }
+        hotkeyManager.onRegistrationsChanged = { [weak self] in
+            self?.settingsController?.refreshFromConfig()
+        }
         hotkeyManager.apply(configStore.config.advanced.hotkeys)
 
         // Wire up live log updates
@@ -151,8 +154,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                     sourceAppBundleID: sourceBundleID,
                     isFnPressed: isFn,
                     isOptionPressed: isOption,
-                    isAirDrop: isAirDrop,
-                    isFromBrowserExtension: false
+                    isAirDrop: isAirDrop
                 )
             case .showSettings:
                 showSettingsWindow()
@@ -174,11 +176,22 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
-        // If user launched Vane directly with --settings flag (useful for testing), open Settings
+        // If user launched Vane directly with --settings flag (useful for testing), open Settings.
+        // On a brand-new install where Vane isn't default browser yet and no URL launched it,
+        // open Settings -> General once so the app isn't invisible on notched MacBooks.
         if CommandLine.arguments.contains("--settings") {
             showSettingsWindow()
         } else if CommandLine.arguments.contains("--preview-prompt") {
             showPreviewPrompt()
+        } else if queued.isEmpty && !CommandLine.arguments.contains("--no-first-run") {
+            let firstRunKey = "VaneHasCompletedFirstRun"
+            let hasRunBefore = UserDefaults.standard.bool(forKey: firstRunKey)
+            if !hasRunBefore {
+                UserDefaults.standard.set(true, forKey: firstRunKey)
+                if !browserService.isDefaultBrowser() {
+                    showSettingsWindow(initialTab: .general)
+                }
+            }
         }
     }
 
@@ -225,6 +238,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         if cfg.launchAtLogin != prev.launchAtLogin {
             syncLaunchAtLogin(enabled: cfg.launchAtLogin)
         }
+        settingsController?.refreshFromConfig()
     }
 
     private func syncLaunchAtLogin(enabled: Bool) {
@@ -244,6 +258,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             let plist: [String: Any] = [
                 "Label": bundleID,
+                "AssociatedBundleIdentifiers": [bundleID],
                 "ProgramArguments": ["/usr/bin/open", "-g", bundlePath],
                 "RunAtLoad": true,
                 "LimitLoadToSessionType": "Aqua"
@@ -333,21 +348,22 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             sourceAppBundleID: sourceBundleID,
             isFnPressed: isFn,
             isOptionPressed: isOption,
-            isAirDrop: isAirDrop,
-            isFromBrowserExtension: false
+            isAirDrop: isAirDrop
         )
     }
 
     private func extractSourceAppBundleID(from event: NSAppleEventDescriptor) -> String? {
+        let selfBundleID = Bundle.main.bundleIdentifier
         if let pidDesc = event.attributeDescriptor(forKeyword: AEKeyword(keySenderPIDAttr)) {
             let pid = pidDesc.int32Value
-            if pid > 0, let running = NSRunningApplication(processIdentifier: pid) {
+            if pid > 0, let running = NSRunningApplication(processIdentifier: pid),
+               running.bundleIdentifier != selfBundleID {
                 return running.bundleIdentifier
             }
         }
         // Best-effort fallback to frontmost non-Vane app
         if let front = NSWorkspace.shared.frontmostApplication,
-           front.bundleIdentifier != Bundle.main.bundleIdentifier {
+           front.bundleIdentifier != selfBundleID {
             return front.bundleIdentifier
         }
         return nil
@@ -395,8 +411,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                 sourceAppBundleID: sourceBundleID,
                 isFnPressed: isFn,
                 isOptionPressed: isOption,
-                isAirDrop: false,
-                isFromBrowserExtension: false
+                isAirDrop: false
             )
         default:
             NSLog("Vane ignored unknown vane:// action: %@", host)
@@ -411,7 +426,6 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         isFnPressed: Bool = false,
         isOptionPressed: Bool = false,
         isAirDrop: Bool = false,
-        isFromBrowserExtension: Bool = false,
         forcePrompt: Bool = false,
         forceBackground: Bool = false
     ) {
@@ -422,8 +436,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let cfg = configStore.config
 
-        // If opt-in short-URL expansion is enabled and host is a known shortener, expand async first
-        if cfg.advanced.expandRedirectsAndShortURLs &&
+        // If opt-in online short-URL expansion is enabled and host is a known shortener, expand async first
+        if cfg.advanced.expandShortURLsOnline &&
             url.scheme?.lowercased() != "mailto" &&
             URLCleaner.isShortenerURL(url, customDomains: cfg.advanced.customShortenerDomains) {
             Task { @MainActor [weak self] in
@@ -432,6 +446,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                     url,
                     customDomains: cfg.advanced.customShortenerDomains
                 )
+                let preTrace: [String] = (expanded != url)
+                    ? ["Expanded short URL online -> \(expanded.absoluteString)"]
+                    : ["Short URL online expansion unchanged"]
                 self.executeRouteSync(
                     expanded,
                     originalURL: url,
@@ -439,9 +456,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                     isFnPressed: isFnPressed,
                     isOptionPressed: isOptionPressed,
                     isAirDrop: isAirDrop,
-                    isFromBrowserExtension: isFromBrowserExtension,
                     forcePrompt: forcePrompt,
-                    forceBackground: forceBackground
+                    forceBackground: forceBackground,
+                    preTrace: preTrace
                 )
             }
             return
@@ -454,9 +471,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             isFnPressed: isFnPressed,
             isOptionPressed: isOptionPressed,
             isAirDrop: isAirDrop,
-            isFromBrowserExtension: isFromBrowserExtension,
             forcePrompt: forcePrompt,
-            forceBackground: forceBackground
+            forceBackground: forceBackground,
+            preTrace: []
         )
     }
 
@@ -467,15 +484,17 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         isFnPressed: Bool,
         isOptionPressed: Bool,
         isAirDrop: Bool,
-        isFromBrowserExtension: Bool,
         forcePrompt: Bool,
-        forceBackground: Bool
+        forceBackground: Bool,
+        preTrace: [String]
     ) {
         let cfg = configStore.config
         var evalCfg = cfg
+        var extraPrefixTrace = preTrace
         if menuBarController.isRulesPaused {
             evalCfg.rules = []
             evalCfg.builtInAppOverrides = [:]
+            extraPrefixTrace.append("Rules paused — skipped custom rules and built-in apps")
         }
 
         let ctx = RouteContext(
@@ -484,7 +503,6 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             isFnPressed: isFnPressed,
             isOptionPressed: isOptionPressed,
             isAirDrop: isAirDrop,
-            isFromBrowserExtension: isFromBrowserExtension,
             isScreenLocked: isScreenLocked,
             selfBundleID: Bundle.main.bundleIdentifier ?? "dev.harshit.vane"
         )
@@ -494,6 +512,39 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             config: evalCfg,
             installedBundleIDs: browserService.installedBundleIDs
         )
+        if !extraPrefixTrace.isEmpty {
+            decision = RouteDecision(
+                originalURL: originalURL,
+                finalURL: decision.finalURL,
+                destination: decision.destination,
+                matchedRuleName: decision.matchedRuleName,
+                openInBackground: decision.openInBackground,
+                forceNewWindow: decision.forceNewWindow,
+                trace: extraPrefixTrace + decision.trace,
+                elapsedMicroseconds: decision.elapsedMicroseconds
+            )
+        }
+
+        // Never drop a link if a configured target browser was later uninstalled: fall back to Prompt
+        if case .browser(let bundleID, _, _) = decision.destination,
+           browserService.appURL(for: bundleID) == nil {
+            let fallbackDest: Destination = (isScreenLocked && cfg.prompt.skipWhenScreenLocked)
+                ? cfg.alternativeDestination
+                : .prompt
+            let fallbackNote = fallbackDest == .prompt
+                ? "Target browser \(bundleID) not installed -> falling back to Prompt"
+                : "Target browser \(bundleID) not installed (screen locked) -> falling back to Alternative destination"
+            decision = RouteDecision(
+                originalURL: originalURL,
+                finalURL: decision.finalURL,
+                destination: fallbackDest,
+                matchedRuleName: decision.matchedRuleName,
+                openInBackground: decision.openInBackground,
+                forceNewWindow: decision.forceNewWindow,
+                trace: decision.trace + [fallbackNote],
+                elapsedMicroseconds: decision.elapsedMicroseconds
+            )
+        }
 
         if forcePrompt {
             decision = RouteDecision(
@@ -633,18 +684,30 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         configStore.update { cfg in
             cfg.rules.insert(rule, at: 0)
         }
+        settingsController?.refreshFromConfig()
     }
 
     // MARK: - Clipboard & macOS Services
 
     public func openClipboardURL(useAlternative: Bool = false, forcePrompt: Bool = false) {
-        guard let raw = NSPasteboard.general.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !raw.isEmpty else {
-            NSSound.beep()
-            return
+        let pboard = NSPasteboard.general
+        var firstURL: URL?
+
+        if let objects = pboard.readObjects(forClasses: [NSURL.self], options: nil) as? [URL] {
+            firstURL = objects.first { Self.isAllowedRoutableURL($0, allowMailto: false) }
         }
-        let urls = extractURLs(from: raw)
-        guard let first = urls.first else {
+        if firstURL == nil, let urlString = pboard.string(forType: .URL),
+           let url = URL(string: urlString.trimmingCharacters(in: .whitespacesAndNewlines)),
+           Self.isAllowedRoutableURL(url, allowMailto: false) {
+            firstURL = url
+        }
+        if firstURL == nil,
+           let raw = pboard.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !raw.isEmpty {
+            firstURL = extractURLs(from: raw).first
+        }
+
+        guard let first = firstURL else {
             NSSound.beep()
             return
         }
@@ -731,7 +794,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: - On-Demand Windows (Deallocated Cleanly on Close)
 
-    public func showSettingsWindow() {
+    public func showSettingsWindow(initialTab: SettingsWindowController.Tab = .browsers) {
         if let existing = settingsController {
             existing.window?.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
@@ -742,6 +805,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             browserService: browserService,
             ruleEngine: ruleEngine,
             historyStore: historyStore,
+            hotkeyManager: hotkeyManager,
+            initialTab: initialTab,
             onPreviewPrompt: { [weak self] in self?.showPreviewPrompt() }
         )
         controller.onClose = { [weak self] in
@@ -755,7 +820,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         settingsController = controller
         controller.showWindow(nil)
         NSApp.activate(ignoringOtherApps: true)
-        browserService.refreshInBackground(customAppPaths: configStore.config.customAppPaths)
+        browserService.refreshInBackground(customAppPaths: configStore.config.customAppPaths) { [weak self] in
+            self?.settingsController?.refreshFromConfig()
+        }
     }
 
     public func showPreviewPrompt() {

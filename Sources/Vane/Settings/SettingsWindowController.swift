@@ -45,12 +45,12 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
         var preferredHeight: CGFloat {
             switch self {
             case .general: return 360
-            case .browsers: return 340
+            case .browsers: return 296
             case .apps: return 500
             case .prompt: return 360
             case .rules: return 460
             case .extras: return 360
-            case .advanced: return 490
+            case .advanced: return 500
             }
         }
     }
@@ -59,6 +59,7 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
     private let browserService: BrowserService
     private let ruleEngine: RuleEngine
     private let historyStore: HistoryStore
+    private let hotkeyManager: GlobalHotkeyManager?
     private let onPreviewPrompt: () -> Void
     public var onClose: (() -> Void)?
 
@@ -72,22 +73,26 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
         browserService: BrowserService,
         ruleEngine: RuleEngine,
         historyStore: HistoryStore,
+        hotkeyManager: GlobalHotkeyManager? = nil,
+        initialTab: Tab = .browsers,
         onPreviewPrompt: @escaping () -> Void
     ) {
         self.configStore = configStore
         self.browserService = browserService
         self.ruleEngine = ruleEngine
         self.historyStore = historyStore
+        self.hotkeyManager = hotkeyManager
         self.onPreviewPrompt = onPreviewPrompt
+        self.currentTab = initialTab
 
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 540, height: 340),
+            contentRect: NSRect(x: 0, y: 0, width: 540, height: initialTab.preferredHeight),
             styleMask: [.titled, .closable, .miniaturizable],
             backing: .buffered,
             defer: false
         )
         window.toolbarStyle = .preference
-        window.title = Tab.browsers.title
+        window.title = initialTab.title
         window.isReleasedWhenClosed = false
         window.center()
 
@@ -98,12 +103,30 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
         toolbar.delegate = self
         toolbar.allowsUserCustomization = false
         toolbar.displayMode = .iconAndLabel
-        toolbar.selectedItemIdentifier = Tab.browsers.toolbarID
+        toolbar.selectedItemIdentifier = initialTab.toolbarID
         window.toolbar = toolbar
 
         containerView.translatesAutoresizingMaskIntoConstraints = false
         window.contentView = containerView
-        selectTab(.browsers, animate: false)
+        selectTab(initialTab, animate: false)
+    }
+
+    private func currentScrollView() -> NSScrollView? {
+        if let direct = containerView.subviews.first as? NSScrollView {
+            return direct
+        }
+        return containerView.subviews.first?.subviews.compactMap { $0 as? NSScrollView }.first
+    }
+
+    public func refreshFromConfig() {
+        guard window?.isVisible == true, activeSheet == nil else { return }
+        let savedOrigin = currentScrollView()?.contentView.bounds.origin
+        selectTab(currentTab, animate: false)
+        if let savedOrigin, let scroll = currentScrollView() {
+            scroll.documentView?.layoutSubtreeIfNeeded()
+            scroll.contentView.scroll(to: savedOrigin)
+            scroll.reflectScrolledClipView(scroll.contentView)
+        }
     }
 
     required init?(coder: NSCoder) { nil }
@@ -307,9 +330,17 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
             self?.openShownBrowsersSheet()
         }
 
-        let profileCount = browserService.discoveredBrowsers.reduce(0) { $0 + $1.profiles.count }
-        let profileWord = profileCount == 1 ? "profile" : "profiles"
-        let browserWord = browserService.discoveredBrowsers.count == 1 ? "browser" : "browsers"
+        let exposedProfileCount = browserService.discoveredBrowsers.reduce(0) { sum, b in
+            sum + ((b.supportsProfiles && b.profiles.count > 1) ? b.profiles.count : 0)
+        }
+        let browserCount = browserService.discoveredBrowsers.count
+        let browserWord = browserCount == 1 ? "browser" : "browsers"
+        let profileSummary: String
+        if exposedProfileCount > 0 {
+            profileSummary = "Detected \(browserCount) \(browserWord) and \(exposedProfileCount) profiles (Chromium & Firefox/Zen)."
+        } else {
+            profileSummary = "Detected \(browserCount) \(browserWord) (Chromium & Firefox/Zen multi-profile support)."
+        }
         let rescanBtn = SettingsUI.button(title: "Rescan Browsers") { [weak self] in
             guard let self else { return }
             self.browserService.clearIconCache()
@@ -318,11 +349,10 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
         }
 
         let card = SettingsUI.makeCard(rows: [
-            SettingsUI.makeRow(title: "Browser", trailing: primaryPopup),
+            SettingsUI.makeRow(title: "Primary browser", trailing: primaryPopup),
             SettingsUI.makeRow(
                 title: "Alternative browser",
-                subtitle: "Press the Fn key while clicking a link to open it in the alternative browser.",
-                helpTooltip: "Hold Fn while clicking any link to bypass rules and use this browser or prompt.",
+                subtitle: "Hold Fn while clicking a link to open it in the alternative browser.",
                 trailing: altPopup
             ),
             SettingsUI.makeRow(
@@ -332,7 +362,7 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
             ),
             SettingsUI.makeRow(
                 title: "Browser profiles",
-                subtitle: "Detected \(browserService.discoveredBrowsers.count) \(browserWord) and \(profileCount) \(profileWord) (Chromium & Firefox/Zen).",
+                subtitle: profileSummary,
                 trailing: rescanBtn
             )
         ])
@@ -617,13 +647,16 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
         let adv = configStore.config.advanced
         let stack = makePaneStack()
 
-        let expandCheck = SettingsUI.checkbox(isOn: adv.expandRedirectsAndShortURLs) { [weak self] on in
-            self?.configStore.update { $0.advanced.expandRedirectsAndShortURLs = on }
+        let unwrapCheck = SettingsUI.checkbox(isOn: adv.unwrapRedirectsOffline) { [weak self] on in
+            self?.configStore.update { $0.advanced.unwrapRedirectsOffline = on }
+        }
+        let expandOnlineCheck = SettingsUI.checkbox(isOn: adv.expandShortURLsOnline) { [weak self] on in
+            self?.configStore.update { $0.advanced.expandShortURLsOnline = on }
         }
         let shortenersBtn = SettingsUI.button(title: "Custom Domains…", controlSize: .small) { [weak self] in
             self?.editShorteners()
         }
-        let expandTrailing = NSStackView(views: [expandCheck, shortenersBtn])
+        let expandTrailing = NSStackView(views: [expandOnlineCheck, shortenersBtn])
         expandTrailing.spacing = 8
 
         let globalJSCheck = SettingsUI.checkbox(isOn: adv.globalTransformEnabled) { [weak self] on in
@@ -680,14 +713,15 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
             }
         }
 
-        let extPromptCheck = SettingsUI.checkbox(isOn: adv.forcePromptFromExtension) { [weak self] on in
-            self?.configStore.update { $0.advanced.forcePromptFromExtension = on }
-        }
-
         let card1 = SettingsUI.makeCard(rows: [
             SettingsUI.makeRow(
-                title: "Expand redirect and short URLs",
-                subtitle: "Unwraps SafeLinks/Google/Slack/Facebook redirects offline and resolves shorteners.",
+                title: "Unwrap redirect links offline",
+                subtitle: "Strips Outlook SafeLinks, Google, Facebook, Slack, Reddit, and Proofpoint wrappers locally.",
+                trailing: unwrapCheck
+            ),
+            SettingsUI.makeRow(
+                title: "Expand short URLs online",
+                subtitle: "Sends a HEAD request to resolve t.co, bit.ly, and custom shorteners before routing.",
                 trailing: expandTrailing
             ),
             SettingsUI.makeRow(
@@ -704,19 +738,20 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
         ])
 
         let card3 = SettingsUI.makeCard(rows: [
-            SettingsUI.makeRow(title: "Store history of the last 100 opened links", trailing: histCheck),
-            SettingsUI.makeRow(
-                title: "Force show prompt when opening from browser extension",
-                subtitle: "Hold Option when activating to bypass the prompt.",
-                trailing: extPromptCheck
-            )
+            SettingsUI.makeRow(title: "Store history of the last 100 opened links", trailing: histCheck)
         ])
 
         stack.addArrangedSubview(SettingsUI.makeSectionHeader("URL Processing"))
         addFullWidth(card1, to: stack)
         stack.addArrangedSubview(SettingsUI.makeSectionHeader("Global Keyboard Shortcuts"))
         addFullWidth(card2, to: stack)
-        stack.addArrangedSubview(SettingsUI.makeSectionHeader("History & Extensions"))
+        if let failed = hotkeyManager?.failedRegistrations, !failed.isEmpty {
+            let warn = NSTextField(wrappingLabelWithString: "One or more shortcuts could not be registered — another app or macOS shortcut is already using it.")
+            warn.font = NSFont.systemFont(ofSize: 11, weight: .medium)
+            warn.textColor = .systemOrange
+            addFullWidth(warn, to: stack)
+        }
+        stack.addArrangedSubview(SettingsUI.makeSectionHeader("History"))
         addFullWidth(card3, to: stack)
 
         return SettingsUI.makeScrollable(stack)

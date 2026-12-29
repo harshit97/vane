@@ -2,6 +2,12 @@ import Foundation
 import VaneCore
 
 enum VaneCLI {
+    static var programName: String {
+        let raw = CommandLine.arguments.first ?? "vane"
+        let base = URL(fileURLWithPath: raw).lastPathComponent
+        return base.isEmpty ? "vane" : base
+    }
+
     static func run() {
         let args = Array(CommandLine.arguments.dropFirst())
         guard let sub = args.first else {
@@ -12,7 +18,7 @@ enum VaneCLI {
         switch sub {
         case "test":
             guard args.count >= 2, let url = URL(string: args[1]), url.scheme != nil else {
-                fputs("Usage: vane-cli test <url> [--source <bundleID>] [--fn] [--airdrop]\n", stderr)
+                fputs("Usage: \(programName) test <url> [--source <bundleID>] [--fn] [--airdrop]\n", stderr)
                 exit(1)
             }
             var sourceApp: String?
@@ -36,7 +42,7 @@ enum VaneCLI {
                     i += 1
                 default:
                     fputs("Error: unknown flag '\(args[i])'\n", stderr)
-                    fputs("Usage: vane-cli test <url> [--source <bundleID>] [--fn] [--airdrop]\n", stderr)
+                    fputs("Usage: \(programName) test <url> [--source <bundleID>] [--fn] [--airdrop]\n", stderr)
                     exit(1)
                 }
             }
@@ -66,7 +72,7 @@ enum VaneCLI {
 
         case "clean":
             guard args.count == 2, let url = URL(string: args[1]), url.scheme != nil else {
-                fputs("Usage: vane-cli clean <url>\n", stderr)
+                fputs("Usage: \(programName) clean <url>\n", stderr)
                 exit(1)
             }
             let unwrapped = URLCleaner.unwrapRedirects(url)
@@ -88,12 +94,12 @@ enum VaneCLI {
 
     static func printUsage(to stream: UnsafeMutablePointer<FILE>) {
         fputs("""
-        vane-cli — Vane routing inspector
+        \(programName) — Vane routing inspector
 
         Commands:
-          vane-cli test <url> [--source <bundleID>] [--fn] [--airdrop]
-          vane-cli clean <url>
-          vane-cli config-path
+          \(programName) test <url> [--source <bundleID>] [--fn] [--airdrop]
+          \(programName) clean <url>
+          \(programName) config-path
         
         """, stream)
     }

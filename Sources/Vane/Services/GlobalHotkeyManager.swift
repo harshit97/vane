@@ -24,7 +24,9 @@ public final class GlobalHotkeyManager {
     nonisolated(unsafe) private var eventHandlerRef: EventHandlerRef?
     nonisolated(unsafe) private var registeredRefs: [Action: EventHotKeyRef] = [:]
     nonisolated(unsafe) private var retainedBox: Unmanaged<CallbackBox>?
+    public private(set) var failedRegistrations: [Action: OSStatus] = [:]
     public var onAction: ((Action) -> Void)?
+    public var onRegistrationsChanged: (() -> Void)?
 
     public init() {
         installHandler()
@@ -56,6 +58,7 @@ public final class GlobalHotkeyManager {
 
     public func apply(_ config: GlobalHotkeysConfig) {
         unregisterAll()
+        failedRegistrations.removeAll()
         if let spec = config.toggleMenu {
             register(action: .toggleMenu, spec: spec)
         }
@@ -65,6 +68,7 @@ public final class GlobalHotkeyManager {
         if let spec = config.openClipboardAlternative {
             register(action: .openClipboardAlternative, spec: spec)
         }
+        onRegistrationsChanged?()
     }
 
     private func unregisterAll() {
@@ -88,6 +92,7 @@ public final class GlobalHotkeyManager {
         if status == noErr, let ref {
             registeredRefs[action] = ref
         } else {
+            failedRegistrations[action] = status
             NSLog("Vane RegisterEventHotKey failed for action %u (OSStatus %d)", action.rawValue, status)
         }
     }
@@ -158,12 +163,48 @@ public final class GlobalHotkeyManager {
         return mods
     }
 
+    private static let specialKeyNames: [UInt32: String] = [
+        36: "↩",
+        48: "⇥",
+        49: "Space",
+        51: "⌫",
+        53: "⎋",
+        76: "⌤",
+        96: "F5",
+        97: "F6",
+        98: "F7",
+        99: "F3",
+        100: "F8",
+        101: "F9",
+        103: "F11",
+        105: "F13",
+        107: "F14",
+        109: "F10",
+        111: "F12",
+        113: "F15",
+        115: "↖",
+        116: "⇞",
+        117: "⌦",
+        118: "F4",
+        119: "↘",
+        120: "F2",
+        121: "⇟",
+        122: "F1",
+        123: "←",
+        124: "→",
+        125: "↓",
+        126: "↑"
+    ]
+
     public static func displayString(keyCode: UInt32, modifiers: NSEvent.ModifierFlags, characters: String?) -> String {
         var out = ""
         if modifiers.contains(.control) { out += "⌃" }
         if modifiers.contains(.option) { out += "⌥" }
         if modifiers.contains(.shift) { out += "⇧" }
         if modifiers.contains(.command) { out += "⌘" }
+        if let special = specialKeyNames[keyCode] {
+            return out + special
+        }
         let keyLabel = (characters?.uppercased().trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? "#\(keyCode)"
         return out + keyLabel
     }

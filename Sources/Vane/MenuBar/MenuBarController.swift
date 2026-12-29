@@ -12,7 +12,9 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
     private var isMenuOpen: Bool = false
     private var pendingRemovalAfterMenuClose: Bool = false
 
-    public var isRulesPaused: Bool = false
+    public var isRulesPaused: Bool = false {
+        didSet { updateStatusButtonAppearance() }
+    }
 
     public var onSelectPrimary: ((Destination) -> Void)?
     public var onDirectLaunchBrowser: ((Destination) -> Void)?
@@ -84,11 +86,17 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
         }
         if let btn = item.button {
             btn.image = Self.makeMenuBarIcon(style: style)
-            btn.toolTip = "Vane"
+            updateStatusButtonAppearance()
         }
     }
 
-    /// Renders a crisp monochrome template icon for the menu bar matching Vane's symmetric winged emblem.
+    private func updateStatusButtonAppearance() {
+        guard let btn = statusItem?.button else { return }
+        btn.alphaValue = isRulesPaused ? 0.45 : 1.0
+        btn.toolTip = isRulesPaused ? "Vane (Rules Paused)" : "Vane"
+    }
+
+    /// Renders a bold, high-legibility 3-part monochrome template icon for 18×18pt menu bar display.
     public static func makeMenuBarIcon(style: MenuBarIconStyle) -> NSImage {
         if style == .arrow {
             let size = NSSize(width: 18, height: 18)
@@ -102,67 +110,49 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
                 NSColor.black.setFill()
                 NSColor.black.setStroke()
 
-                // Symmetric upward arrowhead
+                // 1. Crisp upward arrowhead (optical top at y = 0.92)
                 let head = NSBezierPath()
-                head.move(to: pt(0.50, 0.94))
-                head.line(to: pt(0.35, 0.68))
+                head.move(to: pt(0.50, 0.92))
+                head.line(to: pt(0.32, 0.67))
                 head.line(to: pt(0.50, 0.74))
-                head.line(to: pt(0.65, 0.68))
+                head.line(to: pt(0.68, 0.67))
                 head.close()
                 head.fill()
 
-                // Central vertical shaft
-                let shaft = NSBezierPath()
-                shaft.lineWidth = w * 0.085
-                shaft.lineCapStyle = .round
-                shaft.move(to: pt(0.50, 0.76))
-                shaft.line(to: pt(0.50, 0.10))
-                shaft.stroke()
-
-                // Tail fins
-                let tail = NSBezierPath()
-                tail.lineWidth = w * 0.085
-                tail.lineCapStyle = .round
-                tail.lineJoinStyle = .round
-                tail.move(to: pt(0.38, 0.10))
-                tail.line(to: pt(0.50, 0.24))
-                tail.line(to: pt(0.62, 0.10))
-                tail.stroke()
-
-                // Central concentric ring
-                let r = w * 0.19
+                // 2. Central open ring (stopped stems keep the interior crisp at 1x & 2x)
+                let ringCenterY: CGFloat = 0.43
+                let r = w * 0.165
                 let ring = NSBezierPath(ovalIn: NSRect(
                     x: rect.midX - r,
-                    y: rect.minY + h * 0.49 - r,
+                    y: rect.minY + h * ringCenterY - r,
                     width: r * 2,
                     height: r * 2
                 ))
-                ring.lineWidth = w * 0.095
+                ring.lineWidth = w * 0.115
                 ring.stroke()
 
-                // Symmetric routing wing arcs
-                for sign in [-1.0 as CGFloat, 1.0 as CGFloat] {
-                    let upper = NSBezierPath()
-                    upper.lineWidth = w * 0.095
-                    upper.lineCapStyle = .round
-                    upper.move(to: pt(0.50 + sign * 0.19, 0.56))
-                    upper.curve(
-                        to: pt(0.50 + sign * 0.44, 0.68),
-                        controlPoint1: pt(0.50 + sign * 0.28, 0.70),
-                        controlPoint2: pt(0.50 + sign * 0.36, 0.70)
-                    )
-                    upper.stroke()
+                // Short upper neck + lower tail stem
+                let stem = NSBezierPath()
+                stem.lineWidth = w * 0.11
+                stem.lineCapStyle = .round
+                stem.move(to: pt(0.50, 0.74))
+                stem.line(to: pt(0.50, ringCenterY + 0.175))
+                stem.move(to: pt(0.50, ringCenterY - 0.175))
+                stem.line(to: pt(0.50, 0.09))
+                stem.stroke()
 
-                    let lower = NSBezierPath()
-                    lower.lineWidth = w * 0.09
-                    lower.lineCapStyle = .round
-                    lower.move(to: pt(0.50 + sign * 0.19, 0.43))
-                    lower.curve(
-                        to: pt(0.50 + sign * 0.42, 0.52),
-                        controlPoint1: pt(0.50 + sign * 0.30, 0.43),
-                        controlPoint2: pt(0.50 + sign * 0.36, 0.52)
+                // 3. Single sweeping pair of symmetric routing wings (>= 2pt negative space)
+                for sign in [-1.0 as CGFloat, 1.0 as CGFloat] {
+                    let wing = NSBezierPath()
+                    wing.lineWidth = w * 0.11
+                    wing.lineCapStyle = .round
+                    wing.move(to: pt(0.50 + sign * 0.24, 0.38))
+                    wing.curve(
+                        to: pt(0.50 + sign * 0.41, 0.61),
+                        controlPoint1: pt(0.50 + sign * 0.36, 0.38),
+                        controlPoint2: pt(0.50 + sign * 0.41, 0.49)
                     )
-                    lower.stroke()
+                    wing.stroke()
                 }
                 return true
             }
@@ -194,6 +184,15 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
             warn.image = NSImage(systemSymbolName: "exclamationmark.triangle", accessibilityDescription: nil)
             warn.target = self
             menu.addItem(warn)
+            menu.addItem(.separator())
+        }
+
+        // Prominent resume banner when rules are paused
+        if isRulesPaused {
+            let paused = NSMenuItem(title: "Rules Paused — Resume", action: #selector(togglePauseClicked), keyEquivalent: "")
+            paused.image = NSImage(systemSymbolName: "pause.circle", accessibilityDescription: nil)
+            paused.target = self
+            menu.addItem(paused)
             menu.addItem(.separator())
         }
 

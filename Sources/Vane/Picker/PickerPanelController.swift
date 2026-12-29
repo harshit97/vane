@@ -124,10 +124,13 @@ private final class BrowserTileView: NSView {
         let boxSize = iconSize + boxPad * 2
 
         highlightBox.boxType = .custom
-        highlightBox.borderWidth = 0
-        highlightBox.cornerRadius = max(10, iconSize * 0.24)
+        highlightBox.borderWidth = 1
+        highlightBox.borderColor = .clear
+        highlightBox.cornerRadius = max(12, iconSize * 0.28)
         highlightBox.contentViewMargins = .zero
         highlightBox.fillColor = .clear
+        highlightBox.wantsLayer = true
+        highlightBox.layer?.cornerCurve = .continuous
         highlightBox.translatesAutoresizingMaskIntoConstraints = false
 
         iconView.image = icon
@@ -232,10 +235,12 @@ private final class BrowserTileView: NSView {
     private func updateHighlight() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
             if isSelected {
-                highlightBox.fillColor = .controlAccentColor
+                highlightBox.fillColor = NSColor.controlAccentColor.withAlphaComponent(0.22)
+                highlightBox.borderColor = NSColor.controlAccentColor.withAlphaComponent(0.48)
                 shortcutField.textColor = .labelColor
             } else {
                 highlightBox.fillColor = .clear
+                highlightBox.borderColor = .clear
                 shortcutField.textColor = .secondaryLabelColor
             }
         }
@@ -260,6 +265,7 @@ public final class PickerPanelController: NSObject {
     private var resignObservers: [NSObjectProtocol] = []
     private var altActionBar: NSStackView?
     private var qrPopover: NSPopover?
+    private var activeSharePicker: NSSharingServicePicker?
     private var shownAtTimestamp: TimeInterval = 0
     private var isPreview: Bool = false
     private var isMenuTracking: Bool = false
@@ -309,11 +315,11 @@ public final class PickerPanelController: NSObject {
         // Build compact translucent panel
         let panel = FloatingPickerPanel(
             contentRect: NSRect(x: 0, y: 0, width: 220, height: 80),
-            styleMask: [.borderless, .nonactivatingPanel],
+            styleMask: [.borderless],
             backing: .buffered,
             defer: false
         )
-        panel.level = .floating
+        panel.level = .popUpMenu
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = true
@@ -326,6 +332,7 @@ public final class PickerPanelController: NSObject {
         effectView.state = .active
         effectView.wantsLayer = true
         effectView.layer?.cornerRadius = 18
+        effectView.layer?.cornerCurve = .continuous
         effectView.layer?.masksToBounds = true
         effectView.layer?.borderWidth = 0.75
         effectView.updateBorderColor()
@@ -384,22 +391,33 @@ public final class PickerPanelController: NSObject {
             rowStack.addArrangedSubview(tile)
         }
 
-        // Trailing More (...) button
+        // Trailing More (...) button optically aligned with the browser icon centerline
         let moreButton = NSButton()
         moreButton.bezelStyle = .regularSquare
         moreButton.isBordered = false
-        moreButton.image = NSImage(systemSymbolName: "ellipsis.circle", accessibilityDescription: "More")?
-            .withSymbolConfiguration(.init(pointSize: max(18, iconSize * 0.50), weight: .regular))
+        moreButton.image = NSImage(systemSymbolName: "ellipsis", accessibilityDescription: "More")?
+            .withSymbolConfiguration(.init(pointSize: max(14, iconSize * 0.34), weight: .semibold))
         moreButton.contentTintColor = .secondaryLabelColor
         moreButton.target = self
         moreButton.action = #selector(moreButtonClicked(_:))
         moreButton.toolTip = "Copy, QR Code, or Share"
         moreButton.translatesAutoresizingMaskIntoConstraints = false
+
+        let boxSize = iconSize + 10
+        let moreContainer = NSView()
+        moreContainer.translatesAutoresizingMaskIntoConstraints = false
+        moreContainer.addSubview(moreButton)
+        let moreWidth = max(26, iconSize * 0.62)
+        let bottomOffset: CGFloat = showNames ? 18 : 2
         NSLayoutConstraint.activate([
-            moreButton.widthAnchor.constraint(equalToConstant: max(28, iconSize * 0.72)),
-            moreButton.heightAnchor.constraint(equalToConstant: max(28, iconSize * 0.72))
+            moreContainer.widthAnchor.constraint(equalToConstant: moreWidth),
+            moreButton.topAnchor.constraint(equalTo: moreContainer.topAnchor, constant: 18),
+            moreButton.bottomAnchor.constraint(equalTo: moreContainer.bottomAnchor, constant: -bottomOffset),
+            moreButton.centerXAnchor.constraint(equalTo: moreContainer.centerXAnchor),
+            moreButton.widthAnchor.constraint(equalToConstant: moreWidth),
+            moreButton.heightAnchor.constraint(equalToConstant: boxSize)
         ])
-        rowStack.addArrangedSubview(moreButton)
+        rowStack.addArrangedSubview(moreContainer)
 
         // Wrap row in a horizontal scroll view only if it would exceed the screen width.
         rowStack.layoutSubtreeIfNeeded()
@@ -415,6 +433,10 @@ public final class PickerPanelController: NSObject {
             rowScroll.translatesAutoresizingMaskIntoConstraints = false
             let rowHeight = ceil(rowStack.fittingSize.height)
             NSLayoutConstraint.activate([
+                rowStack.topAnchor.constraint(equalTo: rowScroll.contentView.topAnchor),
+                rowStack.leadingAnchor.constraint(equalTo: rowScroll.contentView.leadingAnchor),
+                rowStack.heightAnchor.constraint(equalToConstant: rowHeight),
+                rowStack.widthAnchor.constraint(equalToConstant: naturalRowWidth),
                 rowScroll.widthAnchor.constraint(equalToConstant: maxRowWidth),
                 rowScroll.heightAnchor.constraint(equalToConstant: rowHeight + 4)
             ])
@@ -486,8 +508,10 @@ public final class PickerPanelController: NSObject {
 
         self.panel = panel
 
-        // Activate panel cleanly so keyboard shortcuts work immediately
-        NSApp.activate(ignoringOtherApps: true)
+        // Order onto the active Space first, then activate without .activateAllWindows
+        // so full-screen Spaces stay put while keyboard shortcuts work immediately.
+        panel.orderFrontRegardless()
+        NSRunningApplication.current.activate()
         panel.makeKeyAndOrderFront(nil)
 
         installDismissMonitors(for: panel)
@@ -496,6 +520,7 @@ public final class PickerPanelController: NSObject {
     public func dismiss(notify: Bool = true, restoreFocus: Bool = false) {
         qrPopover?.close()
         qrPopover = nil
+        activeSharePicker = nil
         removeDismissMonitors()
         panel?.orderOut(nil)
         panel = nil
@@ -653,6 +678,20 @@ public final class PickerPanelController: NSObject {
             return true
         }
 
+        // Hardware digit keycodes (1..9 top row + numpad) so Shift+1..9 works
+        // even though AppKit's charactersIgnoringModifiers still applies Shift ("!".."(").
+        if let digit = Self.digitForKeyCode(event.keyCode) {
+            let digitStr = "\(digit)"
+            if let match = tiles.firstIndex(where: { $0.shortcutLabel == digitStr }) {
+                activate(index: match, modifiers: mods)
+                return true
+            }
+            if digit >= 1, digit <= tiles.count {
+                activate(index: digit - 1, modifiers: mods)
+                return true
+            }
+        }
+
         // Single-key selection: custom a-z or positional 1-9
         if let chars = event.charactersIgnoringModifiers?.lowercased(), chars.count == 1 {
             if let match = tiles.firstIndex(where: { $0.shortcutLabel == chars }) {
@@ -702,6 +741,7 @@ public final class PickerPanelController: NSObject {
             height: newSize.height
         )
         panel.setFrame(clampedFrame(desiredFrame, in: visible), display: true)
+        panel.invalidateShadow()
     }
 
     // MARK: - Context Menu & More Menu
@@ -784,6 +824,7 @@ public final class PickerPanelController: NSObject {
         menu.addItem(.separator())
 
         let sharePicker = NSSharingServicePicker(items: [url])
+        self.activeSharePicker = sharePicker
         let shareRoot = sharePicker.standardShareMenuItem
         shareRoot.image = NSImage(systemSymbolName: "square.and.arrow.up", accessibilityDescription: nil)
         menu.addItem(shareRoot)
@@ -801,7 +842,24 @@ public final class PickerPanelController: NSObject {
 
     @objc private func qrCodeClicked() {
         guard let url = currentURL, let panel, let anchor = panel.contentView else { return }
-        guard let qrImg = Self.generateQRCode(for: url.absoluteString, size: 180) else { return }
+        guard let qrImg = Self.generateQRCode(for: url.absoluteString, size: 180) else {
+            NSSound.beep()
+            let vc = NSViewController()
+            let container = NSView(frame: NSRect(x: 0, y: 0, width: 220, height: 52))
+            let msg = NSTextField(wrappingLabelWithString: "URL is too long to encode as a QR code.")
+            msg.frame = NSRect(x: 12, y: 12, width: 196, height: 28)
+            msg.alignment = .center
+            msg.font = NSFont.systemFont(ofSize: 11.5)
+            msg.textColor = .secondaryLabelColor
+            container.addSubview(msg)
+            vc.view = container
+            let pop = NSPopover()
+            pop.contentViewController = vc
+            pop.behavior = .transient
+            pop.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: .maxY)
+            self.qrPopover = pop
+            return
+        }
 
         let vc = NSViewController()
         let container = NSView(frame: NSRect(x: 0, y: 0, width: 204, height: 224))
@@ -882,12 +940,27 @@ public final class PickerPanelController: NSObject {
         return host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
     }
 
+    private static func digitForKeyCode(_ keyCode: UInt16) -> Int? {
+        switch keyCode {
+        case 18, 83: return 1
+        case 19, 84: return 2
+        case 20, 85: return 3
+        case 21, 86: return 4
+        case 23, 87: return 5
+        case 22, 88: return 6
+        case 26, 89: return 7
+        case 28, 91: return 8
+        case 25, 92: return 9
+        default: return nil
+        }
+    }
+
     private static func privateVariant(for destination: Destination) -> Destination? {
-        guard case .browser(let bundleID, _, false) = destination,
+        guard case .browser(let bundleID, let profileDir, false) = destination,
               BrowserDiscovery.spec(for: bundleID)?.privateFlag != nil else {
             return nil
         }
-        return .browser(bundleID: bundleID, profileDirectory: nil, isPrivate: true)
+        return .browser(bundleID: bundleID, profileDirectory: profileDir, isPrivate: true)
     }
 
     private static func compactURLDisplay(_ url: URL) -> String {
@@ -902,7 +975,8 @@ public final class PickerPanelController: NSObject {
 
     /// Pure-Swift QR code renderer (zero CoreImage / NSCIImageRep linkage).
     private static func generateQRCode(for string: String, size: CGFloat) -> NSImage? {
-        guard let matrix = QRCodeGenerator.generate(string, errorCorrection: .medium, quietZone: 4) else {
+        guard let matrix = QRCodeGenerator.generate(string, errorCorrection: .medium, quietZone: 4)
+            ?? QRCodeGenerator.generate(string, errorCorrection: .low, quietZone: 4) else {
             return nil
         }
         let modulesCount = matrix.totalSize
