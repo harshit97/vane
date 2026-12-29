@@ -1,0 +1,127 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v1.0.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Resolve release version
+        id: ver
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
+          VERSION="${TAG#v}"
+          IS_PRERELEASE="false"
+          if [[ "$VERSION" == *-* ]]; then
+            IS_PRERELEASE="true"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${IS_PRERELEASE}" >> "$GITHUB_OUTPUT"
+
+      - name: Run unit tests
+        run: make test
+
+      - name: Build and package release artifacts
+        run: ./scripts/package-release.sh "${{ steps.ver.outputs.version }}"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.ver.outputs.tag }}
+          VERSION: ${{ steps.ver.outputs.version }}
+          IS_PRERELEASE: ${{ steps.ver.outputs.prerelease }}
+        run: |
+          DMG="dist/Vane-${VERSION}-arm64.dmg"
+          ZIP="dist/Vane-${VERSION}-arm64.zip"
+          SUMS="dist/SHA256SUMS.txt"
+
+          cat > dist/RELEASE_NOTES.md <<EOF
+          ## Install
+
+          Homebrew (recommended):
+          \`\`\`bash
+          brew install --cask harshit97/tap/vane
+          xattr -dr com.apple.quarantine /Applications/Vane.app
+          \`\`\`
+
+          Or download \`Vane-${VERSION}-arm64.dmg\` below and drag **Vane** into Applications, then run the \`xattr\` command above once.
+
+          > Vane is ad-hoc signed, so macOS may say it is damaged until quarantine is cleared once.
+
+          ## Checksums (SHA-256)
+          \`\`\`
+          $(cat "$SUMS")
+          \`\`\`
+          EOF
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$DMG" "$ZIP" "$SUMS" --clobber
+          else
+            EXTRA_FLAGS=()
+            if [[ "$IS_PRERELEASE" == "true" ]]; then
+              EXTRA_FLAGS+=(--prerelease)
+            fi
+            gh release create "$TAG" "$DMG" "$ZIP" "$SUMS" \
+              "${EXTRA_FLAGS[@]}" \
+              --title "Vane ${VERSION}" \
+              --notes-file dist/RELEASE_NOTES.md \
+              --generate-notes
+          fi
+
+      - name: Update Homebrew tap (stable releases with HOMEBREW_TAP_TOKEN)
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          VERSION: ${{ steps.ver.outputs.version }}
+          IS_PRERELEASE: ${{ steps.ver.outputs.prerelease }}
+        run: |
+          if [[ "$IS_PRERELEASE" == "true" ]]; then
+            echo "Skipping Homebrew tap bump for prerelease ${VERSION}."
+            exit 0
+          fi
+          if [ -z "${TAP_TOKEN:-}" ]; then
+            echo "Skipping Homebrew tap bump (HOMEBREW_TAP_TOKEN secret not set)."
+            exit 0
+          fi
+
+          ZIP_SHA="$(awk '/\.zip$/ { print $1 }' dist/SHA256SUMS.txt)"
+          if [[ -z "$ZIP_SHA" || ${#ZIP_SHA} -ne 64 ]]; then
+            echo "error: failed to extract valid SHA-256 for release zip" >&2
+            exit 1
+          fi
+
+          AUTH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TAP_TOKEN" | base64 | tr -d '\n')"
+          git -c "http.https://github.com/.extraheader=${AUTH_HEADER}" clone \
+            "https://github.com/harshit97/homebrew-tap.git" tap
+          cd tap
+
+          sed -i '' -E "s|^([[:space:]]*version[[:space:]]+)[\"'][^\"']*[\"']|\1\"${VERSION}\"|" Casks/vane.rb
+          sed -i '' -E "s|^([[:space:]]*sha256[[:space:]]+)[\"'][^\"']*[\"']|\1\"${ZIP_SHA}\"|" Casks/vane.rb
+
+          grep -q "version \"${VERSION}\"" Casks/vane.rb || { echo "error: version not updated in Casks/vane.rb" >&2; exit 1; }
+          grep -q "sha256 \"${ZIP_SHA}\"" Casks/vane.rb || { echo "error: sha256 not updated in Casks/vane.rb" >&2; exit 1; }
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if ! git diff --quiet Casks/vane.rb; then
+            git commit -am "vane ${VERSION}"
+            git -c "http.https://github.com/.extraheader=${AUTH_HEADER}" push
+          fi
