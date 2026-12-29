@@ -1,51 +1,20 @@
 <p align="center">
-  <img src="docs/icon.png" width="112" alt="Vane app icon" />
+  <img src="assets/icon.png" width="112" alt="Vane" />
 </p>
 
 <h1 align="center">Vane</h1>
 
 <p align="center">
-  A fast macOS browser picker and link router written in Swift and AppKit.
+  Open every link on your Mac in the right browser.
 </p>
 
 <p align="center">
-  macOS 14+ &middot; Apple Silicon &middot; ~12 MB idle &middot; MIT
+  <img src="assets/picker.png" width="640" alt="Vane floating browser picker" />
 </p>
 
-<p align="center">
-  <img src="docs/picker.png" width="680" alt="Vane floating cursor picker" />
-</p>
+Work links belong in one browser, personal stuff in another, and Figma or Zoom links belong in their apps. Set Vane as your default browser and it sends links straight to the right place, or pops up a small picker under your cursor.
 
-Set Vane as your default browser. When you click a link anywhere on macOS, Vane strips tracking parameters, unwraps common redirects, and either sends the URL straight to the right browser, profile, or desktop app, or pops up a small picker at your cursor.
-
-## What it handles
-
-- **Browser profiles and private windows.** Detects profiles in Chromium browsers (Chrome, Brave, Edge, Vivaldi, Helium, and others) and Firefox/Zen, including private browsing targets.
-- **Rules and desktop apps.** Route by domain, hostname, URL prefix, substring, regex, or source app, with optional JavaScript URL transforms and built-in handoff to apps like Discord, Figma, Linear, Notion, Spotify, and Zoom.
-- **Offline link cleaning.** Removes common tracking parameters and unwraps Outlook SafeLinks, Google, Facebook, Slack, LinkedIn, and Reddit redirects before the link ever hits a browser.
-- **Native macOS ergonomics.** Works in Fullscreen Spaces, supports global hotkeys, macOS Services, triggering Apple Shortcuts, QR codes, and a `vane://` URL scheme.
-- **No third-party dependencies.** Pure Swift and AppKit; builds directly with Apple Command Line Tools.
-
-## Picker shortcuts
-
-| Key | Action |
-| :--- | :--- |
-| `1`–`9` or custom letter | Open in that browser or profile |
-| `Shift` + pick | Open in a private window |
-| `Ctrl` + pick | Open in the background |
-| `Cmd` + click | Always open this domain in that browser |
-| `Option` | Reveal quick actions (copy, QR code, share) |
-| `Esc` | Dismiss and return focus to the previous app |
-
-## Settings
-
-<p align="center">
-  <img src="docs/settings.png" width="680" alt="Vane settings window" />
-</p>
-
-Settings live in plain JSON at `~/Library/Application Support/Vane/config.json` and hot-reload automatically when edited.
-
-## Build and install
+## Install
 
 Requires macOS 14+ and Xcode Command Line Tools (`xcode-select --install`).
 
@@ -55,15 +24,31 @@ cd vane
 make install
 ```
 
-Open **Vane**, click its menu bar icon, and choose **Set Vane as Default Browser**. Run `make test` to run the test suite (`VaneCoreTests`).
+Open Vane, click its menu bar icon, and set it as your default browser.
 
-## CLI
+## Why use it
 
-Inspect how a rule matches or clean a URL from the terminal:
+- Pops up right at your cursor. Hit `1`-`9` (or your own keys) to pick a browser, `Shift` for a private window, `Ctrl` to open in the background, or `Cmd+Click` to always open that domain there.
+- Finds your Chromium (Chrome, Brave, Edge, Vivaldi, Helium, etc.) and Firefox/Zen profiles automatically.
+- Routes links by domain, path, regex, or whichever app you clicked from, and hands off links to desktop apps like Figma, Linear, Notion, Discord, Spotify, and Zoom.
+- Strips tracking junk and unwraps Outlook SafeLinks, Google, Facebook, Slack, and Reddit redirects offline before the page loads.
+- Written in plain Swift and AppKit with no third-party dependencies (~12 MB idle RAM).
+
+```text
+in:  https://www.youtube.com/watch?v=dQw4w9WgXcQ&si=abc&utm_source=share
+out: https://www.youtube.com/watch?v=dQw4w9WgXcQ
+```
+
+## Settings
+
+<p align="center">
+  <img src="assets/settings.png" width="640" alt="Vane settings" />
+</p>
+
+Everything saves to `~/Library/Application Support/Vane/config.json` and reloads live when you edit it. You can also test rules or clean URLs from the terminal:
 
 ```bash
-/Applications/Vane.app/Contents/MacOS/vane-cli test "https://github.com/apple/swift?utm_source=test" --source com.tinyspeck.slackmacgap
-/Applications/Vane.app/Contents/MacOS/vane-cli clean "https://www.youtube.com/watch?v=dQw4w9WgXcQ&si=abc"
+/Applications/Vane.app/Contents/MacOS/vane-cli test "https://github.com/apple/swift?utm_source=test"
 ```
 
 ## License

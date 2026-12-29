@@ -88,19 +88,82 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
         }
     }
 
-    /// Renders a crisp monochrome template icon for the menu bar.
+    /// Renders a crisp monochrome template icon for the menu bar matching Vane's symmetric winged emblem.
     public static func makeMenuBarIcon(style: MenuBarIconStyle) -> NSImage {
         if style == .arrow {
-            let size = NSSize(width: 15, height: 15)
+            let size = NSSize(width: 18, height: 18)
             let img = NSImage(size: size, flipped: false) { rect in
-                let path = NSBezierPath()
-                path.move(to: NSPoint(x: rect.width * 0.88, y: rect.height * 0.88))
-                path.line(to: NSPoint(x: rect.width * 0.10, y: rect.height * 0.54))
-                path.line(to: NSPoint(x: rect.width * 0.49, y: rect.height * 0.49))
-                path.line(to: NSPoint(x: rect.width * 0.54, y: rect.height * 0.10))
-                path.close()
+                let w = rect.width
+                let h = rect.height
+                func pt(_ x: CGFloat, _ y: CGFloat) -> NSPoint {
+                    NSPoint(x: rect.minX + x * w, y: rect.minY + y * h)
+                }
+
                 NSColor.black.setFill()
-                path.fill()
+                NSColor.black.setStroke()
+
+                // Symmetric upward arrowhead
+                let head = NSBezierPath()
+                head.move(to: pt(0.50, 0.94))
+                head.line(to: pt(0.35, 0.68))
+                head.line(to: pt(0.50, 0.74))
+                head.line(to: pt(0.65, 0.68))
+                head.close()
+                head.fill()
+
+                // Central vertical shaft
+                let shaft = NSBezierPath()
+                shaft.lineWidth = w * 0.085
+                shaft.lineCapStyle = .round
+                shaft.move(to: pt(0.50, 0.76))
+                shaft.line(to: pt(0.50, 0.10))
+                shaft.stroke()
+
+                // Tail fins
+                let tail = NSBezierPath()
+                tail.lineWidth = w * 0.085
+                tail.lineCapStyle = .round
+                tail.lineJoinStyle = .round
+                tail.move(to: pt(0.38, 0.10))
+                tail.line(to: pt(0.50, 0.24))
+                tail.line(to: pt(0.62, 0.10))
+                tail.stroke()
+
+                // Central concentric ring
+                let r = w * 0.19
+                let ring = NSBezierPath(ovalIn: NSRect(
+                    x: rect.midX - r,
+                    y: rect.minY + h * 0.49 - r,
+                    width: r * 2,
+                    height: r * 2
+                ))
+                ring.lineWidth = w * 0.095
+                ring.stroke()
+
+                // Symmetric routing wing arcs
+                for sign in [-1.0 as CGFloat, 1.0 as CGFloat] {
+                    let upper = NSBezierPath()
+                    upper.lineWidth = w * 0.095
+                    upper.lineCapStyle = .round
+                    upper.move(to: pt(0.50 + sign * 0.19, 0.56))
+                    upper.curve(
+                        to: pt(0.50 + sign * 0.44, 0.68),
+                        controlPoint1: pt(0.50 + sign * 0.28, 0.70),
+                        controlPoint2: pt(0.50 + sign * 0.36, 0.70)
+                    )
+                    upper.stroke()
+
+                    let lower = NSBezierPath()
+                    lower.lineWidth = w * 0.09
+                    lower.lineCapStyle = .round
+                    lower.move(to: pt(0.50 + sign * 0.19, 0.43))
+                    lower.curve(
+                        to: pt(0.50 + sign * 0.42, 0.52),
+                        controlPoint1: pt(0.50 + sign * 0.30, 0.43),
+                        controlPoint2: pt(0.50 + sign * 0.36, 0.52)
+                    )
+                    lower.stroke()
+                }
                 return true
             }
             img.isTemplate = true
