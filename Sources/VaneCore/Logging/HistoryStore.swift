@@ -89,6 +89,7 @@ public final class HistoryStore: @unchecked Sendable {
             if history.count > maxHistoryEntries {
                 history.removeLast(history.count - maxHistoryEntries)
             }
+            generation &+= 1
             snapshotToSave = history
             writeGeneration = generation
         }

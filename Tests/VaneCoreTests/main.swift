@@ -449,6 +449,13 @@ t.run("ConfigStore corrupt backup deduplication & HistoryStore clear-vs-record +
         }
     }
     group.wait()
+    raceStore.flush()
+    let persistedAfterRecords = HistoryStore(historyURL: raceHistURL, loadPersisted: true)
+    try t.expectEqual(
+        persistedAfterRecords.historyEntries().map(\.id),
+        raceStore.historyEntries().map(\.id),
+        "Persisted history snapshot must match latest in-memory generation"
+    )
     raceStore.clearHistory()
     raceStore.flush()
     try t.expect(!FileManager.default.fileExists(atPath: raceHistURL.path), "history.json resurrected after clearHistory()")

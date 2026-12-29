@@ -10,6 +10,7 @@ public final class ConfigStore: @unchecked Sendable {
     private var fileMonitorSource: DispatchSourceFileSystemObject?
     private var monitoredFD: Int32 = -1
     private var pendingReloadWorkItem: DispatchWorkItem?
+    private var pendingNeedsRearm: Bool = false
     private var isWatching: Bool = false
     private var _onReload: ((VaneConfig) -> Void)?
     private var _onError: ((String) -> Void)?
@@ -236,6 +237,7 @@ public final class ConfigStore: @unchecked Sendable {
         isWatching = false
         pendingReloadWorkItem?.cancel()
         pendingReloadWorkItem = nil
+        pendingNeedsRearm = false
         let source = fileMonitorSource
         fileMonitorSource = nil
         monitoredFD = -1
@@ -254,17 +256,16 @@ public final class ConfigStore: @unchecked Sendable {
 
     private func scheduleReloadCheck(rearmWatcher: Bool) {
         lock.lock()
+        pendingNeedsRearm = pendingNeedsRearm || rearmWatcher
         pendingReloadWorkItem?.cancel()
         let item = DispatchWorkItem { [weak self] in
             guard let self else { return }
-            if rearmWatcher {
-                let shouldRearm: Bool
-                self.lock.lock()
-                shouldRearm = self.isWatching
-                self.lock.unlock()
-                if shouldRearm {
-                    self.armDirectoryWatcher()
-                }
+            self.lock.lock()
+            let shouldRearm = self.isWatching && self.pendingNeedsRearm
+            self.pendingNeedsRearm = false
+            self.lock.unlock()
+            if shouldRearm {
+                self.armDirectoryWatcher()
             }
             self.handleDirectoryChange()
         }
