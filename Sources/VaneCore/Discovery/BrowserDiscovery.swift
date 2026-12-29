@@ -335,15 +335,15 @@ public enum BrowserDiscovery {
 
     public static func launchArguments(
         for destination: Destination,
-        url: URL,
+        url: URL? = nil,
         forceNewWindow: Bool = false
     ) -> [String] {
-        guard isValidLaunchURL(url) else {
+        if let url, !isValidLaunchURL(url) {
             return []
         }
 
         guard case .browser(let bundleID, let profileDir, let isPrivate) = destination else {
-            return [url.absoluteString]
+            return url.map { [$0.absoluteString] } ?? []
         }
 
         let spec = Self.spec(for: bundleID)
@@ -377,11 +377,13 @@ public enum BrowserDiscovery {
             }
         }
 
-        // Prevent positional URL from ever being parsed as a CLI flag
-        if spec?.family == .chromium || spec?.family == .opera || spec?.family == .gecko {
-            args.append("--")
+        if let url {
+            // Prevent positional URL from ever being parsed as a CLI flag
+            if spec?.family == .chromium || spec?.family == .opera || spec?.family == .gecko {
+                args.append("--")
+            }
+            args.append(url.absoluteString)
         }
-        args.append(url.absoluteString)
         return args
     }
 

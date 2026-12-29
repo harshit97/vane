@@ -259,6 +259,52 @@ public struct URLCleaner: Sendable {
         return nil
     }
 
+    private static let siteSpecificBySuffix: [String: Set<String>] = {
+        var map: [String: Set<String>] = [:]
+        for entry in siteSpecificTrackingParams where entry.hostSuffix != "google." && entry.hostSuffix != "amazon." {
+            map[entry.hostSuffix, default: []].formUnion(entry.params)
+        }
+        return map
+    }()
+
+    private static let googleSiteParams: Set<String> = {
+        siteSpecificTrackingParams.first { $0.hostSuffix == "google." }?.params ?? []
+    }()
+
+    private static let amazonSiteParams: Set<String> = {
+        siteSpecificTrackingParams.first { $0.hostSuffix == "amazon." }?.params ?? []
+    }()
+
+    private static func matchingSiteParams(for host: String) -> Set<String>? {
+        guard !host.isEmpty else { return nil }
+        var matched: Set<String>? = nil
+
+        @inline(__always)
+        func merge(_ params: Set<String>) {
+            if matched == nil {
+                matched = params
+            } else {
+                matched?.formUnion(params)
+            }
+        }
+
+        if isGoogleHost(host) {
+            merge(googleSiteParams)
+        } else if isAmazonHost(host) {
+            merge(amazonSiteParams)
+        }
+
+        var current = host[...]
+        while true {
+            if let params = siteSpecificBySuffix[String(current)] {
+                merge(params)
+            }
+            guard let dot = current.firstIndex(of: ".") else { break }
+            current = current[current.index(after: dot)...]
+        }
+        return matched
+    }
+
     // MARK: - Tracking Parameter Stripping
 
     public static func stripTrackingParameters(_ url: URL) -> URL {
@@ -268,16 +314,7 @@ public struct URLCleaner: Sendable {
         }
 
         let host = (components.host ?? "").lowercased()
-        var siteParams = Set<String>()
-        for entry in siteSpecificTrackingParams {
-            if entry.hostSuffix == "google." {
-                if isGoogleHost(host) { siteParams.formUnion(entry.params) }
-            } else if entry.hostSuffix == "amazon." {
-                if isAmazonHost(host) { siteParams.formUnion(entry.params) }
-            } else if hostMatchesDomain(host, entry.hostSuffix) {
-                siteParams.formUnion(entry.params)
-            }
-        }
+        let siteParams = matchingSiteParams(for: host)
 
         // Filter raw `&`-separated segments directly so untouched parameters preserve
         // exact percent-encoding (`%2F`, `+`) and valueless flags (`?debug`).
@@ -298,7 +335,7 @@ public struct URLCleaner: Sendable {
             }
             let decodedName = (rawName.replacingOccurrences(of: "+", with: " ").removingPercentEncoding ?? rawName).lowercased()
 
-            var shouldStrip = globalTrackingParams.contains(decodedName) || siteParams.contains(decodedName)
+            var shouldStrip = globalTrackingParams.contains(decodedName) || (siteParams?.contains(decodedName) == true)
             if !shouldStrip {
                 for prefix in trackingPrefixes where decodedName.hasPrefix(prefix) {
                     shouldStrip = true

@@ -338,30 +338,24 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
 
         var rows: [NSView] = []
         for (idx, def) in BuiltInAppsRegistry.all.enumerated() {
-            let popup = NSPopUpButton()
-            popup.controlSize = .small
-            popup.widthAnchor.constraint(equalToConstant: 210).isActive = true
-            popup.tag = idx
-            popup.target = self
-            popup.action = #selector(builtInAppChanged(_:))
-
             let installedDesktopID = def.candidateBundleIDs.first { browserService.installedBundleIDs.contains($0) }
             let extra: (name: String, bundleID: String)? = installedDesktopID.map { (def.name, $0) }
             let currentDest = cfg.builtInAppOverrides[def.id]
             let defaultLabel = "Default (\(browserService.displayName(for: cfg.primaryDestination)))"
 
-            SettingsUI.populateDestinationPopUp(
-                popup,
+            let popup = LazyDestinationPopUpButton(
                 browserService: browserService,
-                selected: currentDest ?? .prompt,
+                selected: currentDest,
                 includePrompt: true,
                 includeCopyURL: false,
                 includeDefaultPlaceholder: defaultLabel,
                 extraAppDestination: extra
             )
-            if currentDest == nil {
-                popup.selectItem(at: 0)
-            }
+            popup.controlSize = .small
+            popup.widthAnchor.constraint(equalToConstant: 210).isActive = true
+            popup.tag = idx
+            popup.target = self
+            popup.action = #selector(builtInAppChanged(_:))
 
             rows.append(SettingsUI.makeRow(title: def.name, trailing: popup))
         }

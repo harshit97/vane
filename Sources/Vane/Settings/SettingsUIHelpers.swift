@@ -120,17 +120,16 @@ enum SettingsUI {
         return row
     }
 
-    static func populateDestinationPopUp(
-        _ popup: NSPopUpButton,
+    static func populateDestinationMenu(
+        _ menu: NSMenu,
         browserService: BrowserService,
-        selected: Destination,
+        selected: Destination?,
         includePrompt: Bool = true,
         includeCopyURL: Bool = false,
         includeDefaultPlaceholder: String? = nil,
         extraAppDestination: (name: String, bundleID: String)? = nil
-    ) {
-        popup.removeAllItems()
-        let menu = NSMenu()
+    ) -> Int {
+        menu.removeAllItems()
 
         func addItem(title: String, dest: Destination?, image: NSImage?) {
             let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
@@ -202,18 +201,142 @@ enum SettingsUI {
             )
         }
 
-        popup.menu = menu
-
-        // Select matching item
-        if includeDefaultPlaceholder != nil && extraAppDestination == nil {
-            // Caller can override selection explicitly
+        if let selected,
+           let idx = menu.items.firstIndex(where: { ($0.representedObject as? DestinationBox)?.destination == selected }) {
+            return idx
         }
-        if let idx = menu.items.firstIndex(where: { ($0.representedObject as? DestinationBox)?.destination == selected }) {
-            popup.selectItem(at: idx)
-        } else if includeDefaultPlaceholder != nil {
-            popup.selectItem(at: 0)
-        } else if popup.numberOfItems > 0 {
-            popup.selectItem(at: 0)
+        return 0
+    }
+
+    static func populateDestinationPopUp(
+        _ popup: NSPopUpButton,
+        browserService: BrowserService,
+        selected: Destination,
+        includePrompt: Bool = true,
+        includeCopyURL: Bool = false,
+        includeDefaultPlaceholder: String? = nil,
+        extraAppDestination: (name: String, bundleID: String)? = nil
+    ) {
+        let menu = popup.menu ?? NSMenu()
+        let selectedIndex = populateDestinationMenu(
+            menu,
+            browserService: browserService,
+            selected: selected,
+            includePrompt: includePrompt,
+            includeCopyURL: includeCopyURL,
+            includeDefaultPlaceholder: includeDefaultPlaceholder,
+            extraAppDestination: extraAppDestination
+        )
+        if popup.menu !== menu {
+            popup.menu = menu
+        }
+        if popup.numberOfItems > 0 {
+            popup.selectItem(at: min(selectedIndex, popup.numberOfItems - 1))
+        }
+    }
+}
+
+// MARK: - Lazy Destination PopUpButton (Defers Full NSMenu Construction Until Click)
+
+@MainActor
+final class LazyDestinationPopUpButton: NSPopUpButton, NSMenuDelegate {
+    private let browserService: BrowserService
+    private let includePrompt: Bool
+    private let includeCopyURL: Bool
+    private let includeDefaultPlaceholder: String?
+    private let extraAppDestination: (name: String, bundleID: String)?
+    private var selectedDestination: Destination?
+    private var isMenuExpanded = false
+
+    init(
+        browserService: BrowserService,
+        selected: Destination?,
+        includePrompt: Bool = true,
+        includeCopyURL: Bool = false,
+        includeDefaultPlaceholder: String? = nil,
+        extraAppDestination: (name: String, bundleID: String)? = nil
+    ) {
+        self.browserService = browserService
+        self.selectedDestination = selected
+        self.includePrompt = includePrompt
+        self.includeCopyURL = includeCopyURL
+        self.includeDefaultPlaceholder = includeDefaultPlaceholder
+        self.extraAppDestination = extraAppDestination
+        super.init(frame: .zero, pullsDown: false)
+
+        let menu = NSMenu()
+        menu.delegate = self
+        self.menu = menu
+        populateCollapsedSelection()
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func sendAction(_ action: Selector?, to target: Any?) -> Bool {
+        // Capture newly chosen destination before menuDidClose collapses back to 1 item.
+        if let box = selectedItem?.representedObject as? DestinationBox {
+            selectedDestination = box.destination
+        } else {
+            selectedDestination = nil
+        }
+        return super.sendAction(action, to: target)
+    }
+
+    private func populateCollapsedSelection() {
+        guard let menu else { return }
+        menu.removeAllItems()
+        let item = NSMenuItem(title: currentDisplayTitle(), action: nil, keyEquivalent: "")
+        item.representedObject = selectedDestination.map { DestinationBox($0) }
+        item.image = currentDisplayImage()
+        menu.addItem(item)
+        selectItem(at: 0)
+        isMenuExpanded = false
+    }
+
+    private func currentDisplayTitle() -> String {
+        guard let dest = selectedDestination else {
+            return includeDefaultPlaceholder ?? "Default"
+        }
+        if let extra = extraAppDestination, dest == .app(bundleID: extra.bundleID) {
+            return "\(extra.name) (Desktop App)"
+        }
+        return browserService.displayName(for: dest)
+    }
+
+    private func currentDisplayImage() -> NSImage? {
+        guard let dest = selectedDestination else {
+            return NSImage(systemSymbolName: "list.bullet", accessibilityDescription: nil)
+        }
+        return browserService.icon(for: dest, size: 16, showProfileBadge: true)
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        guard !isMenuExpanded else { return }
+        isMenuExpanded = true
+        let selectedIndex = SettingsUI.populateDestinationMenu(
+            menu,
+            browserService: browserService,
+            selected: selectedDestination,
+            includePrompt: includePrompt,
+            includeCopyURL: includeCopyURL,
+            includeDefaultPlaceholder: includeDefaultPlaceholder,
+            extraAppDestination: extraAppDestination
+        )
+        if numberOfItems > 0 {
+            selectItem(at: min(selectedIndex, numberOfItems - 1))
+        }
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        // Defer collapsing until after AppKit finishes dispatching sendAction(_:to:) for the clicked item.
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.isMenuExpanded else { return }
+            if let box = self.selectedItem?.representedObject as? DestinationBox {
+                self.selectedDestination = box.destination
+            } else {
+                self.selectedDestination = nil
+            }
+            self.populateCollapsedSelection()
         }
     }
 }
@@ -311,12 +434,13 @@ final class ShortcutRecorderButton: NSButton {
 // MARK: - JavaScript URL Transform Editor Sheet
 
 @MainActor
-final class ScriptEditorSheetController: NSWindowController {
+final class ScriptEditorSheetController: NSWindowController, NSWindowDelegate {
     private let ruleEngine: RuleEngine
     private var scriptTextView = NSTextView()
     private let sampleURLField = NSTextField(string: "https://example.com/path?utm_source=test")
     private let outputLabel = NSTextField(wrappingLabelWithString: "")
     private let onSave: (String) -> Void
+    private var didReleaseContext = false
 
     init(title: String, initialScript: String, sampleURL: String, ruleEngine: RuleEngine, onSave: @escaping (String) -> Void) {
         self.ruleEngine = ruleEngine
@@ -330,6 +454,7 @@ final class ScriptEditorSheetController: NSWindowController {
         )
         win.title = title
         super.init(window: win)
+        win.delegate = self
 
         if !sampleURL.isEmpty {
             sampleURLField.stringValue = sampleURL
@@ -338,6 +463,16 @@ final class ScriptEditorSheetController: NSWindowController {
     }
 
     required init?(coder: NSCoder) { nil }
+
+    private func releaseJSContextIfNeeded() {
+        guard !didReleaseContext else { return }
+        didReleaseContext = true
+        ruleEngine.transformer.releaseIfUnused()
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        releaseJSContextIfNeeded()
+    }
 
     private func buildUI(initialScript: String) {
         guard let content = window?.contentView else { return }
@@ -437,6 +572,7 @@ final class ScriptEditorSheetController: NSWindowController {
     }
 
     @objc private func cancelClicked() {
+        releaseJSContextIfNeeded()
         if let parent = window?.sheetParent, let win = window {
             parent.endSheet(win, returnCode: .cancel)
         } else {
@@ -445,6 +581,7 @@ final class ScriptEditorSheetController: NSWindowController {
     }
 
     @objc private func saveClicked() {
+        releaseJSContextIfNeeded()
         onSave(scriptTextView.string)
         if let parent = window?.sheetParent, let win = window {
             parent.endSheet(win, returnCode: .OK)

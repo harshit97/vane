@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import ImageIO
 import VaneCore
 
 @MainActor
@@ -8,16 +9,25 @@ public final class BrowserService {
     public private(set) var catalog: [BrowserTargetItem] = []
     public private(set) var installedBundleIDs: Set<String> = []
 
-    /// Memory-disciplined icon cache: stores downscaled 64x64pt thumbnails instead of full 1024px ICNS.
-    private var iconCache: [String: NSImage] = [:]
+    /// Pre-indexed O(1) lookup tables rebuilt on every refresh.
+    private var catalogByDestination: [Destination: BrowserTargetItem] = [:]
+    private var appURLByBundleID: [String: URL] = [:]
+
+    /// Bounded icon cache storing compact thumbnails instead of full 1024px ICNS.
+    private let iconCache: NSCache<NSString, NSImage> = {
+        let cache = NSCache<NSString, NSImage>()
+        cache.countLimit = 48
+        return cache
+    }()
     private let selfBundleID: String
+    private var isRefreshingInBackground: Bool = false
 
     public init(selfBundleID: String = Bundle.main.bundleIdentifier ?? "dev.harshit.vane") {
         self.selfBundleID = selfBundleID
     }
 
     /// Known other browser-picker / router bundle IDs excluded from default-visible list.
-    private static let excludedPickerBundleIDs: Set<String> = [
+    nonisolated private static let excludedPickerBundleIDs: Set<String> = [
         "com.sindresorhus.velja",
         "net.kassett.finicky",
         "com.browserosaurus",
@@ -29,28 +39,69 @@ public final class BrowserService {
         "com.apple.launchpad.launcher"
     ]
 
+    private struct DiscoverySnapshot: Sendable {
+        let discovered: [DiscoveredBrowser]
+        let catalog: [BrowserTargetItem]
+        let installedBundleIDs: Set<String>
+        let catalogByDestination: [Destination: BrowserTargetItem]
+        let appURLByBundleID: [String: URL]
+    }
+
     public func refresh(customAppPaths: [String] = []) {
         autoreleasepool {
-            refreshUnlocked(customAppPaths: customAppPaths)
+            let snapshot = Self.scanInstalledBrowsers(
+                customAppPaths: customAppPaths,
+                selfBundleID: selfBundleID
+            )
+            apply(snapshot)
         }
     }
 
-    private func refreshUnlocked(customAppPaths: [String]) {
+    /// Runs browser/profile discovery off the main thread and updates cached indexes on MainActor.
+    public func refreshInBackground(customAppPaths: [String] = [], completion: (() -> Void)? = nil) {
+        guard !isRefreshingInBackground else { return }
+        isRefreshingInBackground = true
+        let selfID = selfBundleID
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let snapshot = autoreleasepool {
+                Self.scanInstalledBrowsers(customAppPaths: customAppPaths, selfBundleID: selfID)
+            }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.isRefreshingInBackground = false
+                self.apply(snapshot)
+                completion?()
+            }
+        }
+    }
+
+    private func apply(_ snapshot: DiscoverySnapshot) {
+        discoveredBrowsers = snapshot.discovered
+        catalog = snapshot.catalog
+        installedBundleIDs = snapshot.installedBundleIDs
+        catalogByDestination = snapshot.catalogByDestination
+        appURLByBundleID = snapshot.appURLByBundleID
+    }
+
+    nonisolated private static func scanInstalledBrowsers(
+        customAppPaths: [String],
+        selfBundleID: String
+    ) -> DiscoverySnapshot {
         let probeURL = URL(string: "https://example.com")!
         let appURLs = NSWorkspace.shared.urlsForApplications(toOpen: probeURL)
 
         var seen = Set<String>()
         var found: [DiscoveredBrowser] = []
+        var urlByBundleID: [String: URL] = [:]
 
         for appURL in appURLs {
             guard let bundle = Bundle(url: appURL),
                   let bundleID = bundle.bundleIdentifier,
                   bundleID.lowercased() != selfBundleID.lowercased(),
-                  !Self.excludedPickerBundleIDs.contains(bundleID.lowercased()),
-                  !seen.contains(bundleID.lowercased()) else {
+                  !excludedPickerBundleIDs.contains(bundleID.lowercased()),
+                  seen.insert(bundleID.lowercased()).inserted else {
                 continue
             }
-            seen.insert(bundleID.lowercased())
 
             let name = (bundle.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
                 ?? (bundle.object(forInfoDictionaryKey: "CFBundleName") as? String)
@@ -59,6 +110,7 @@ public final class BrowserService {
             let spec = BrowserDiscovery.spec(for: bundleID)
             let profiles = BrowserDiscovery.discoverProfiles(for: bundleID)
 
+            urlByBundleID[bundleID.lowercased()] = appURL
             found.append(DiscoveredBrowser(
                 bundleID: bundleID,
                 name: name,
@@ -73,7 +125,6 @@ public final class BrowserService {
 
         // Stable alphabetical order with Safari/Chrome/Helium/Firefox naturally clean
         found.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
-        discoveredBrowsers = found
 
         // Custom apps added by the user (e.g. Safari PWAs, Unite wrappers, desktop apps)
         var seenCustom = Set<String>()
@@ -87,27 +138,48 @@ public final class BrowserService {
             let name = (bundle.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
                 ?? (bundle.object(forInfoDictionaryKey: "CFBundleName") as? String)
                 ?? appURL.deletingPathExtension().lastPathComponent
+            urlByBundleID[bundleID.lowercased()] = appURL
             customTuples.append((bundleID: bundleID, name: name, url: appURL))
         }
 
-        catalog = BrowserDiscovery.buildCatalog(from: found, customApps: customTuples)
+        let catalog = BrowserDiscovery.buildCatalog(from: found, customApps: customTuples)
+
+        var byDest: [Destination: BrowserTargetItem] = [:]
+        byDest.reserveCapacity(catalog.count)
+        for item in catalog {
+            if byDest[item.destination] == nil {
+                byDest[item.destination] = item
+            }
+        }
 
         // Index installed built-in desktop apps too
         var allInstalled = Set(found.map(\.bundleID))
         for def in BuiltInAppsRegistry.all {
             for bid in def.candidateBundleIDs {
-                if NSWorkspace.shared.urlForApplication(withBundleIdentifier: bid) != nil {
+                let lower = bid.lowercased()
+                if let cached = urlByBundleID[lower] {
+                    _ = cached
+                    allInstalled.insert(bid)
+                } else if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bid) {
+                    urlByBundleID[lower] = url
                     allInstalled.insert(bid)
                 }
             }
         }
-        installedBundleIDs = allInstalled
+
+        return DiscoverySnapshot(
+            discovered: found,
+            catalog: catalog,
+            installedBundleIDs: allInstalled,
+            catalogByDestination: byDest,
+            appURLByBundleID: urlByBundleID
+        )
     }
 
     /// Reconciles config.shownBrowsers with the discovered catalog, preserving user order & shortcuts.
     public func reconciledShownBrowsers(config: VaneConfig) -> [ShownBrowserEntry] {
         var result = config.shownBrowsers.filter { entry in
-            catalog.contains(where: { $0.id == entry.id })
+            catalogByDestination[entry.destination] != nil
         }
         let existingIDs = Set(result.map(\.id))
         let isFresh = result.isEmpty
@@ -132,10 +204,9 @@ public final class BrowserService {
 
     public func visibleTargets(config: VaneConfig) -> [(entry: ShownBrowserEntry, item: BrowserTargetItem)] {
         let entries = reconciledShownBrowsers(config: config)
-        let lookup = Dictionary(catalog.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         var out: [(ShownBrowserEntry, BrowserTargetItem)] = []
         for entry in entries where entry.visible {
-            if let item = lookup[entry.id] {
+            if let item = catalogByDestination[entry.destination] {
                 out.append((entry, item))
             }
         }
@@ -157,11 +228,11 @@ public final class BrowserService {
         case .shortcut(let name):
             return "Shortcut: \(name)"
         case .browser, .app:
-            if let item = catalog.first(where: { $0.destination == destination }) {
+            if let item = catalogByDestination[destination] {
                 return item.displayName
             }
             if let bid = destination.targetBundleID,
-               let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bid) {
+               let url = appURL(for: bid) {
                 return url.deletingPathExtension().lastPathComponent
             }
             return destination.targetBundleID ?? destination.idKey
@@ -169,10 +240,15 @@ public final class BrowserService {
     }
 
     public func appURL(for bundleID: String) -> URL? {
-        if let found = discoveredBrowsers.first(where: { $0.bundleID.lowercased() == bundleID.lowercased() }) {
-            return found.appURL
+        let key = bundleID.lowercased()
+        if let cached = appURLByBundleID[key] {
+            return cached
         }
-        return NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID)
+        if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
+            appURLByBundleID[key] = url
+            return url
+        }
+        return nil
     }
 
     public func fallbackBrowserAppURL() -> URL? {
@@ -182,50 +258,77 @@ public final class BrowserService {
         return discoveredBrowsers.first?.appURL
     }
 
-    /// Returns a compact, cached icon (downscaled to max 56x56pt @2x to stay memory-minimal).
+    /// Returns a compact, cached icon (bounded NSCache, skips bitmap rasterization for SF Symbols).
     public func icon(for destination: Destination, size: CGFloat = 48, showProfileBadge: Bool = true) -> NSImage {
-        let key = "\(destination.idKey)@\(Int(size)):\(showProfileBadge)"
-        if let cached = iconCache[key] {
-            return cached
-        }
-
-        let baseImage: NSImage
-        switch destination {
-        case .prompt:
-            baseImage = NSImage(systemSymbolName: "list.bullet", accessibilityDescription: "Prompt")
-                ?? NSImage(size: NSSize(width: size, height: size))
-        case .copyURL:
-            baseImage = NSImage(systemSymbolName: "doc.on.doc", accessibilityDescription: "Copy URL")
-                ?? NSImage(size: NSSize(width: size, height: size))
-        case .shortcut:
-            baseImage = NSImage(systemSymbolName: "square.stack.3d.up.fill", accessibilityDescription: "Shortcut")
-                ?? NSImage(size: NSSize(width: size, height: size))
-        case .browser(let bundleID, _, _), .app(let bundleID):
-            if let url = appURL(for: bundleID) {
-                baseImage = NSWorkspace.shared.icon(forFile: url.path)
-            } else {
-                baseImage = NSImage(systemSymbolName: "globe", accessibilityDescription: "Browser")
-                    ?? NSImage(size: NSSize(width: size, height: size))
+        autoreleasepool {
+            let key = "\(destination.idKey)@\(Int(size)):\(showProfileBadge)" as NSString
+            if let cached = iconCache.object(forKey: key) {
+                return cached
             }
-        }
 
-        let targetItem = catalog.first(where: { $0.destination == destination })
-        let rendered = renderThumbnail(
-            baseImage,
-            size: size,
-            profile: showProfileBadge ? targetItem?.profile : nil,
-            isPrivate: destination.isPrivate
-        )
+            let rendered: NSImage
+            switch destination {
+            case .prompt:
+                rendered = Self.makeSymbolImage(name: "list.bullet", accessibility: "Prompt", size: size)
+            case .copyURL:
+                rendered = Self.makeSymbolImage(name: "doc.on.doc", accessibility: "Copy URL", size: size)
+            case .shortcut:
+                rendered = Self.makeSymbolImage(name: "square.stack.3d.up.fill", accessibility: "Shortcut", size: size)
+            case .browser(let bundleID, _, _), .app(let bundleID):
+                let targetItem = catalogByDestination[destination]
+                let profile = showProfileBadge ? targetItem?.profile : nil
+                let isPrivate = destination.isPrivate
 
-        if iconCache.count > 128 {
-            iconCache.removeAll(keepingCapacity: true)
+                if let url = appURL(for: bundleID) {
+                    let baseImage = NSWorkspace.shared.icon(forFile: url.path)
+                    rendered = renderThumbnail(
+                        baseImage,
+                        size: size,
+                        profile: profile,
+                        isPrivate: isPrivate
+                    )
+                } else if profile == nil && !isPrivate {
+                    rendered = Self.makeSymbolImage(name: "globe", accessibility: "Browser", size: size)
+                } else {
+                    let baseImage = Self.makeSymbolImage(name: "globe", accessibility: "Browser", size: size)
+                    rendered = renderThumbnail(
+                        baseImage,
+                        size: size,
+                        profile: profile,
+                        isPrivate: isPrivate
+                    )
+                }
+            }
+
+            iconCache.setObject(rendered, forKey: key)
+            return rendered
         }
-        iconCache[key] = rendered
-        return rendered
     }
 
     public func clearIconCache() {
-        iconCache.removeAll()
+        iconCache.removeAllObjects()
+    }
+
+    private static func makeSymbolImage(name: String, accessibility: String, size: CGFloat) -> NSImage {
+        if let sym = NSImage(systemSymbolName: name, accessibilityDescription: accessibility)?
+            .withSymbolConfiguration(.init(pointSize: max(12, size * 0.72), weight: .regular)) {
+            sym.isTemplate = true
+            return sym
+        }
+        return NSImage(size: NSSize(width: size, height: size))
+    }
+
+    /// Downsamples a profile avatar file directly to exact badge pixels via ImageIO.
+    private static func loadAvatarThumbnail(atPath path: String, maxPixelSize: Int) -> CGImage? {
+        let url = URL(fileURLWithPath: path)
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: max(16, maxPixelSize),
+            kCGImageSourceShouldCacheImmediately: false
+        ]
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
     }
 
     /// Rasterizes into a single compact 2x NSBitmapImageRep so the original 1024x1024 ICNS NSImage
@@ -271,10 +374,12 @@ public final class BrowserService {
                     height: badgeSize
                 )
                 let path = NSBezierPath(ovalIn: badgeRect)
-                if let avatarPath = profile.avatarPath, let avatarImg = NSImage(contentsOfFile: avatarPath) {
+                let avatarMaxPx = max(24, Int(ceil(badgeSize * scale)))
+                if let avatarPath = profile.avatarPath,
+                   let avatarCG = Self.loadAvatarThumbnail(atPath: avatarPath, maxPixelSize: avatarMaxPx) {
                     NSGraphicsContext.saveGraphicsState()
                     path.addClip()
-                    avatarImg.draw(in: badgeRect, from: .zero, operation: .sourceOver, fraction: 1.0)
+                    ctx.cgContext.draw(avatarCG, in: badgeRect)
                     NSGraphicsContext.restoreGraphicsState()
                     NSColor.white.setStroke()
                     path.lineWidth = 1.2
@@ -316,16 +421,18 @@ public final class BrowserService {
                 path.stroke()
 
                 if let sym = NSImage(systemSymbolName: "eyeglasses", accessibilityDescription: "Private")?
-                    .withSymbolConfiguration(.init(pointSize: badgeSize * 0.46, weight: .semibold)) {
-                    let tinted = Self.tintImage(sym, color: .white)
-                    let symSize = tinted.size
+                    .withSymbolConfiguration(
+                        NSImage.SymbolConfiguration(pointSize: badgeSize * 0.46, weight: .semibold)
+                            .applying(.init(paletteColors: [.white]))
+                    ) {
+                    let symSize = sym.size
                     let symRect = NSRect(
                         x: badgeRect.midX - symSize.width / 2,
                         y: badgeRect.midY - symSize.height / 2,
                         width: symSize.width,
                         height: symSize.height
                     )
-                    tinted.draw(in: symRect)
+                    sym.draw(in: symRect)
                 }
             }
         }
@@ -334,15 +441,6 @@ public final class BrowserService {
         let out = NSImage(size: NSSize(width: size, height: size))
         out.addRepresentation(rep)
         return out
-    }
-
-    private static func tintImage(_ image: NSImage, color: NSColor) -> NSImage {
-        let copy = image.copy() as! NSImage
-        copy.lockFocus()
-        color.set()
-        NSRect(origin: .zero, size: copy.size).fill(using: .sourceAtop)
-        copy.unlockFocus()
-        return copy
     }
 
     // MARK: - Default Browser Status

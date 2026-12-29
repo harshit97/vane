@@ -24,6 +24,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     private var hasFinishedLaunching: Bool = false
     private var isHotkeyManagerLoaded: Bool = false
     private var pendingAppleEvents: [PendingAppleEvent] = []
+    private lazy var lastAppliedConfig: VaneConfig = configStore.config
+    private lazy var linkDetector: NSDataDetector? = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue)
 
     private enum PendingAppleEvent {
         case route(url: URL, sourceBundleID: String?, isFn: Bool, isOption: Bool, isAirDrop: Bool)
@@ -125,6 +127,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         setupMainMenu()
 
         // Ensure launch-at-login state matches saved config
+        lastAppliedConfig = configStore.config
         syncLaunchAtLogin(enabled: configStore.config.launchAtLogin)
 
         // Drain any Apple Events queued during cold launch now that browsers/config/wiring are ready
@@ -193,30 +196,46 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func applyConfigSideEffects(_ cfg: VaneConfig) {
-        menuBarController.applyVisibility()
-        hotkeyManager.apply(cfg.advanced.hotkeys)
-        if !cfg.advanced.globalTransformEnabled && !cfg.rules.contains(where: { $0.transformEnabled }) {
+        let prev = lastAppliedConfig
+        lastAppliedConfig = cfg
+
+        if cfg.showMenuBarIcon != prev.showMenuBarIcon || cfg.menuBarIconStyle != prev.menuBarIconStyle {
+            menuBarController.applyVisibility()
+        }
+        if cfg.advanced.hotkeys != prev.advanced.hotkeys {
+            hotkeyManager.apply(cfg.advanced.hotkeys)
+        }
+        let hadTransforms = prev.advanced.globalTransformEnabled || prev.rules.contains(where: { $0.transformEnabled })
+        let hasTransforms = cfg.advanced.globalTransformEnabled || cfg.rules.contains(where: { $0.transformEnabled })
+        if hadTransforms && !hasTransforms {
             ruleEngine.transformer.releaseIfUnused()
         }
-        if cfg.advanced.storeHistory {
+        if cfg.advanced.storeHistory && !prev.advanced.storeHistory {
             historyStore.loadFromDisk()
         }
-        syncLaunchAtLogin(enabled: cfg.launchAtLogin)
+        if cfg.launchAtLogin != prev.launchAtLogin {
+            syncLaunchAtLogin(enabled: cfg.launchAtLogin)
+        }
     }
 
     private func syncLaunchAtLogin(enabled: Bool) {
         // Use a standard user LaunchAgent plist (reliable for both Developer-ID and ad-hoc signed builds)
+        let bundleID = Bundle.main.bundleIdentifier ?? "dev.harshit.vane"
         let agentsDir = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/LaunchAgents", isDirectory: true)
-        let plistURL = agentsDir.appendingPathComponent("dev.harshit.vane.plist")
+        let plistURL = agentsDir.appendingPathComponent("\(bundleID).plist")
 
         if enabled {
-            let appPath = Bundle.main.bundleURL.path.hasPrefix("/Applications/")
-                ? Bundle.main.bundleURL.path
-                : "/Applications/Vane.app"
+            let bundlePath = Bundle.main.bundleURL.path
+            guard bundlePath.hasSuffix(".app"),
+                  !bundlePath.hasPrefix("/Volumes/"),
+                  !bundlePath.contains("/AppTranslocation/") else {
+                NSLog("Vane skipped creating LaunchAgent for non-installed bundle path: %@", bundlePath)
+                return
+            }
             let plist: [String: Any] = [
-                "Label": "dev.harshit.vane",
-                "ProgramArguments": ["/usr/bin/open", "-g", appPath],
+                "Label": bundleID,
+                "ProgramArguments": ["/usr/bin/open", "-g", bundlePath],
                 "RunAtLoad": true,
                 "LimitLoadToSessionType": "Aqua"
             ]
@@ -228,9 +247,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             try? FileManager.default.removeItem(at: plistURL)
         }
 
-        // Also keep SMAppService in sync when available
+        // Always unregister legacy SMAppService.mainApp so Vane never double-launches.
         let service = SMAppService.mainApp
-        if !enabled && service.status == .enabled {
+        if service.status == .enabled {
             try? service.unregister()
         }
     }
@@ -610,7 +629,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func extractURLs(from text: String) -> [URL] {
         var found: [URL] = []
-        if let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue) {
+        if let detector = linkDetector {
             let range = NSRange(text.startIndex..., in: text)
             for match in detector.matches(in: text, options: [], range: range) {
                 if let url = match.url,
@@ -636,7 +655,6 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             NSApp.activate(ignoringOtherApps: true)
             return
         }
-        browserService.refresh(customAppPaths: configStore.config.customAppPaths)
         let controller = SettingsWindowController(
             configStore: configStore,
             browserService: browserService,
@@ -655,6 +673,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         settingsController = controller
         controller.showWindow(nil)
         NSApp.activate(ignoringOtherApps: true)
+        browserService.refreshInBackground(customAppPaths: configStore.config.customAppPaths)
     }
 
     public func showPreviewPrompt() {

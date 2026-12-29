@@ -208,6 +208,10 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
         menu.addItem(quitItem)
     }
 
+    public func menuDidClose(_ menu: NSMenu) {
+        browserService.clearIconCache()
+    }
+
     @objc private func setAsDefaultClicked() {
         browserService.requestSetAsDefaultBrowser { _ in }
     }

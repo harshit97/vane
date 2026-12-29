@@ -49,7 +49,7 @@ public final class BrowserLauncher {
             cfg.activates = !openInBackground
             NSWorkspace.shared.open([url], withApplicationAt: appURL, configuration: cfg)
 
-        case .browser(let bundleID, let profileDir, let isPrivate):
+        case .browser(let bundleID, let profileDir, _):
             guard let appURL = browserService.appURL(for: bundleID) else {
                 NSLog("Vane could not locate browser for bundle ID %@", bundleID)
                 return
@@ -60,8 +60,14 @@ public final class BrowserLauncher {
                 return
             }
 
-            let needsCLIArgs = (profileDir != nil && !profileDir!.isEmpty) || isPrivate || forceNewWindow
-            if !needsCLIArgs {
+            // Only enter the CLI-args path when BrowserDiscovery actually emits CLI flags
+            // (so Safari/WebKit/Arc never drop URLs when forceNewWindow is true).
+            let cliFlags = BrowserDiscovery.launchArguments(
+                for: destination,
+                url: nil,
+                forceNewWindow: forceNewWindow
+            )
+            if cliFlags.isEmpty {
                 let cfg = NSWorkspace.OpenConfiguration()
                 cfg.activates = !openInBackground
                 NSWorkspace.shared.open([url], withApplicationAt: appURL, configuration: cfg)
@@ -82,56 +88,55 @@ public final class BrowserLauncher {
                 NSLog("Vane produced empty CLI launch arguments for %@", bundleID)
                 return
             }
-            launchViaOpenCommand(
-                appURL: appURL,
-                bundleID: bundleID,
-                args: cliArgs,
-                openInBackground: openInBackground,
-                needsNewInstanceForProfile: (profileDir != nil || isPrivate)
-            )
+
+            let spec = BrowserDiscovery.spec(for: bundleID)
+            let cfg = NSWorkspace.OpenConfiguration()
+            cfg.activates = !openInBackground
+            cfg.arguments = cliArgs
+            // Ensure running instances receive CLI flags instead of LaunchServices silently dropping them.
+            if spec?.family == .chromium || spec?.family == .opera || (forceNewWindow && spec?.family == .gecko) {
+                cfg.createsNewApplicationInstance = true
+            }
+            NSWorkspace.shared.openApplication(at: appURL, configuration: cfg) { _, error in
+                if let error {
+                    NSLog("Vane failed to launch %@: %@", bundleID, error.localizedDescription)
+                }
+            }
         }
     }
 
     /// Launches a browser/profile directly without a URL (Option-click in Menu Bar).
     public func launchBrowserAppOnly(_ destination: Destination) {
-        guard case .browser(let bundleID, let profileDir, let isPrivate) = destination,
-              let appURL = browserService.appURL(for: bundleID) else {
-            if case .app(let bundleID) = destination,
-               let appURL = browserService.appURL(for: bundleID) {
-                NSWorkspace.shared.openApplication(at: appURL, configuration: NSWorkspace.OpenConfiguration())
-            }
-            return
-        }
-
-        if (profileDir == nil || profileDir!.isEmpty) && !isPrivate {
+        switch destination {
+        case .app(let bundleID):
+            guard let appURL = browserService.appURL(for: bundleID) else { return }
             NSWorkspace.shared.openApplication(at: appURL, configuration: NSWorkspace.OpenConfiguration())
-            return
-        }
 
-        let spec = BrowserDiscovery.spec(for: bundleID)
-        var args: [String] = []
-        if let prof = profileDir, !prof.isEmpty {
-            guard BrowserDiscovery.isValidProfileDirectory(prof) else {
+        case .browser(let bundleID, let profileDir, _):
+            guard let appURL = browserService.appURL(for: bundleID) else { return }
+            if let prof = profileDir, !prof.isEmpty, !BrowserDiscovery.isValidProfileDirectory(prof) {
                 NSLog("Vane rejected invalid profile directory for %@", bundleID)
                 return
             }
-            if spec?.family == .chromium {
-                args.append("--profile-directory=\(prof)")
-            } else if spec?.family == .gecko {
-                args.append("-P")
-                args.append(prof)
+
+            let args = BrowserDiscovery.launchArguments(for: destination, url: nil, forceNewWindow: false)
+            let cfg = NSWorkspace.OpenConfiguration()
+            if !args.isEmpty {
+                let spec = BrowserDiscovery.spec(for: bundleID)
+                cfg.arguments = args
+                if spec?.family == .chromium || spec?.family == .opera || spec?.family == .gecko {
+                    cfg.createsNewApplicationInstance = true
+                }
             }
+            NSWorkspace.shared.openApplication(at: appURL, configuration: cfg) { _, error in
+                if let error {
+                    NSLog("Vane failed to launch %@: %@", bundleID, error.localizedDescription)
+                }
+            }
+
+        default:
+            return
         }
-        if isPrivate, let flag = spec?.privateFlag {
-            args.append(flag)
-        }
-        launchViaOpenCommand(
-            appURL: appURL,
-            bundleID: bundleID,
-            args: args,
-            openInBackground: false,
-            needsNewInstanceForProfile: true
-        )
     }
 
     public func copyURLToClipboard(_ url: URL, extras: ExtrasConfig) {
@@ -149,41 +154,6 @@ public final class BrowserLauncher {
         let pb = NSPasteboard.general
         pb.clearContents()
         pb.setString(stringToCopy, forType: .string)
-    }
-
-    private func launchViaOpenCommand(
-        appURL: URL,
-        bundleID: String,
-        args: [String],
-        openInBackground: Bool,
-        needsNewInstanceForProfile: Bool
-    ) {
-        let spec = BrowserDiscovery.spec(for: bundleID)
-        DispatchQueue.global(qos: .userInitiated).async {
-            let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-            var openArgs: [String] = []
-            if openInBackground {
-                openArgs.append("-g")
-            }
-            // For Chromium browsers, `-n` ensures `--profile-directory` / `--incognito` flags
-            // are forwarded to the running browser process instead of being ignored by LaunchServices.
-            if needsNewInstanceForProfile && (spec?.family == .chromium || spec?.family == .opera) {
-                openArgs.append("-n")
-            }
-            openArgs.append("-a")
-            openArgs.append(appURL.path)
-            if !args.isEmpty {
-                openArgs.append("--args")
-                openArgs.append(contentsOf: args)
-            }
-            proc.arguments = openArgs
-            do {
-                try proc.run()
-            } catch {
-                NSLog("Vane failed to launch %@ via /usr/bin/open: %@", bundleID, error.localizedDescription)
-            }
-        }
     }
 
     private func runAppleShortcut(name: String, url: URL, sourceAppBundleID: String?) {

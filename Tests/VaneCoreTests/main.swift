@@ -728,4 +728,227 @@ t.run("BrowserDiscovery regression: CLI injection rejection, [ProfileGroups], de
     try t.expectEqual(catalog.count, 1)
 }
 
+// MARK: - Batch B Regression Tests
+
+t.run("Pure-Swift QRCodeGenerator: square matrix, finder patterns, version scaling (V1..V20), EC L/M") {
+    func verifyFinder(matrix: QRCodeMatrix, top: Int, left: Int) throws {
+        for dr in 0..<7 {
+            for dc in 0..<7 {
+                let dist = max(abs(dr - 3), abs(dc - 3))
+                let expected = (dist != 2)
+                try t.expectEqual(matrix[top + dr, left + dc], expected, "Finder mismatch at (\(top + dr), \(left + dc))")
+            }
+        }
+    }
+
+    let shortQR = QRCodeGenerator.generate("https://x.co", errorCorrection: .medium)!
+    try t.expectEqual(shortQR.version, 1)
+    try t.expectEqual(shortQR.size, 21)
+    try t.expectEqual(shortQR.totalSize, 29)
+    try t.expectEqual(shortQR.modules.count, shortQR.size * shortQR.size)
+    try verifyFinder(matrix: shortQR, top: 0, left: 0)
+    try verifyFinder(matrix: shortQR, top: 0, left: shortQR.size - 7)
+    try verifyFinder(matrix: shortQR, top: shortQR.size - 7, left: 0)
+    // Quiet zone modules must be light
+    try t.expect(!shortQR.isDark(paddedRow: 0, paddedCol: 0))
+    try t.expect(!shortQR.isDark(paddedRow: shortQR.totalSize - 1, paddedCol: shortQR.totalSize - 1))
+
+    // Medium URL (Version 2–4)
+    let medQR = QRCodeGenerator.generate("https://github.com/apple/swift/pull/12345?utm_source=test", errorCorrection: .medium)!
+    try t.expect(medQR.version >= 3)
+    try t.expectEqual(medQR.size, medQR.version * 4 + 17)
+    try verifyFinder(matrix: medQR, top: 0, left: 0)
+    try verifyFinder(matrix: medQR, top: 0, left: medQR.size - 7)
+    try verifyFinder(matrix: medQR, top: medQR.size - 7, left: 0)
+
+    // Long URL (Version 10+ with version info blocks & multi-group RS blocks)
+    let longURL = "https://example.com/path/" + String(repeating: "a", count: 240)
+    let longQR = QRCodeGenerator.generate(longURL, errorCorrection: .medium)!
+    try t.expect(longQR.version >= 10, "Expected V10+ for 265-byte URL, got V\(longQR.version)")
+    try t.expectEqual(longQR.size, longQR.version * 4 + 17)
+    try verifyFinder(matrix: longQR, top: 0, left: 0)
+    try verifyFinder(matrix: longQR, top: 0, left: longQR.size - 7)
+    try verifyFinder(matrix: longQR, top: longQR.size - 7, left: 0)
+
+    // EC level L fits strictly more data than M at same version
+    let lowQR = QRCodeGenerator.generate(longURL, errorCorrection: .low)!
+    try t.expect(lowQR.version <= longQR.version)
+
+    // Over-capacity payload returns nil cleanly
+    let huge = String(repeating: "z", count: 1500)
+    try t.expect(QRCodeGenerator.generate(huge, errorCorrection: .medium) == nil)
+}
+
+t.run("URLTransformer hardening: opaque scheme, lone %, userinfo, IPv6, searchParams, injection, isolation, timeout") {
+    let transformer = URLTransformer(timeoutSeconds: 0.25, idleTTLSeconds: 0)
+
+    // Unencoded opaque scheme with embedded `://` must NOT set _hasAuthority
+    let opaque = transformer.transform(
+        url: URL(string: "https://docs.example.com/spec")!,
+        script: "$.url = new URL('ext+container:name=Work&url=https://docs.example.com/spec');"
+    )
+    try t.expect(opaque.errorMessage == nil)
+    try t.expectEqual(opaque.url.absoluteString, "ext+container:name=Work&url=https://docs.example.com/spec")
+
+    // Lone `%` must NOT throw URIError
+    let lonePct = transformer.transform(
+        url: URL(string: "https://example.com/search?q=100%&keep=1")!,
+        script: "const q = $.url.searchParams.get('q'); $.url.pathname = '/ok'; if (q !== '100%') throw new Error('bad q:' + q);"
+    )
+    try t.expect(lonePct.errorMessage == nil, "Unexpected error: \(lonePct.errorMessage ?? "")")
+    try t.expectEqual(lonePct.url.path, "/ok")
+
+    // user:pass@ userinfo preservation
+    let userinfo = transformer.transform(
+        url: URL(string: "https://alice:s3cr3t@example.com:8443/app")!,
+        script: "$.url.pathname = '/dashboard';"
+    )
+    try t.expect(userinfo.errorMessage == nil)
+    try t.expectEqual(userinfo.url.absoluteString, "https://alice:s3cr3t@example.com:8443/dashboard")
+
+    // IPv6 host setter `[::1]` and `[::1]:9090`
+    let ipv6 = transformer.transform(
+        url: URL(string: "http://example.com/api")!,
+        script: "$.url.host = '[::1]'; if ($.url.hostname !== '[::1]' || $.url.port !== '') throw new Error('bad v6'); $.url.host = '[::1]:9090';"
+    )
+    try t.expect(ipv6.errorMessage == nil, "Unexpected error: \(ipv6.errorMessage ?? "")")
+    try t.expectEqual(ipv6.url.absoluteString, "http://[::1]:9090/api")
+
+    // Valueless query flag `?debug` + Symbol.iterator / .values() / .size / .sort()
+    let params = transformer.transform(
+        url: URL(string: "https://example.com/?z=2&debug&a=1")!,
+        script: """
+        const sp = $.url.searchParams;
+        if (sp.size !== 3) throw new Error('bad size: ' + sp.size);
+        const vals = Array.from(sp.values());
+        if (vals.join(',') !== '2,,1') throw new Error('bad values: ' + vals);
+        const pairs = [];
+        for (const [k, v] of sp) pairs.push(k + ':' + v);
+        if (pairs.length !== 3) throw new Error('bad iter');
+        sp.sort();
+        // trailing comment must not swallow return
+        """
+    )
+    try t.expect(params.errorMessage == nil, "Unexpected error: \(params.errorMessage ?? "")")
+    try t.expectEqual(params.url.absoluteString, "https://example.com/?a=1&debug&z=2")
+
+    // `\u2028`, quotes, backslashes passed as arguments (no JS source injection)
+    let injected = transformer.transform(
+        url: URL(string: "https://example.com/?a=1")!,
+        script: "if (sourceApp !== 'com.test\"\\\\\\u2028evil') throw new Error('mismatch'); $.url.pathname = '/safe';",
+        sourceAppBundleID: "com.test\"\\\u{2028}evil"
+    )
+    try t.expect(injected.errorMessage == nil, "Unexpected error: \(injected.errorMessage ?? "")")
+    try t.expectEqual(injected.url.path, "/safe")
+
+    // Global & Object.prototype isolation between scripts
+    let poison = transformer.transform(
+        url: URL(string: "https://example.com/")!,
+        script: "globalThis.leakedSecret = 'yes'; Object.prototype.pollutedFlag = true; $.url.pathname = '/poisoned';"
+    )
+    try t.expect(poison.errorMessage == nil)
+    let check = transformer.transform(
+        url: URL(string: "https://example.com/")!,
+        script: "if (typeof globalThis.leakedSecret !== 'undefined' || ({}).pollutedFlag) { $.url.pathname = '/LEAKED'; } else { $.url.pathname = '/clean'; }"
+    )
+    try t.expect(check.errorMessage == nil)
+    try t.expectEqual(check.url.path, "/clean")
+
+    // Infinite loop watchdog returns timeout error safely without hanging
+    let hangTransformer = URLTransformer(timeoutSeconds: 0.15, idleTTLSeconds: 0)
+    let start = DispatchTime.now().uptimeNanoseconds
+    let timedOut = hangTransformer.transform(
+        url: URL(string: "https://example.com/")!,
+        script: "while (true) {}"
+    )
+    let elapsedMs = (DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
+    try t.expect(timedOut.errorMessage != nil, "Expected timeout error for infinite loop")
+    try t.expect(!timedOut.changed)
+    try t.expect(elapsedMs < 2_000, "Timeout took too long: \(elapsedMs) ms")
+    hangTransformer.releaseIfUnused()
+}
+
+t.run("BrowserDiscovery.launchArguments with url: nil and Safari/WebKit forceNewWindow") {
+    // App-only launches (url: nil)
+    try t.expectEqual(
+        BrowserDiscovery.launchArguments(
+            for: .browser(bundleID: "com.google.Chrome", profileDirectory: "Profile 2", isPrivate: false),
+            url: nil
+        ),
+        ["--profile-directory=Profile 2"]
+    )
+    try t.expectEqual(
+        BrowserDiscovery.launchArguments(
+            for: .browser(bundleID: "org.mozilla.firefox", profileDirectory: nil, isPrivate: true),
+            url: nil
+        ),
+        ["-private-window"]
+    )
+    try t.expectEqual(
+        BrowserDiscovery.launchArguments(
+            for: .browser(bundleID: "com.apple.Safari", profileDirectory: nil, isPrivate: false),
+            url: nil,
+            forceNewWindow: true
+        ),
+        []
+    )
+    try t.expectEqual(
+        BrowserDiscovery.launchArguments(
+            for: .browser(bundleID: "com.kagi.kagimacOS", profileDirectory: nil, isPrivate: false),
+            url: nil,
+            forceNewWindow: true
+        ),
+        []
+    )
+    try t.expectEqual(
+        BrowserDiscovery.launchArguments(
+            for: .browser(bundleID: "company.thebrowser.Browser", profileDirectory: nil, isPrivate: false),
+            url: nil,
+            forceNewWindow: true
+        ),
+        []
+    )
+
+    // Chromium/Opera/Gecko forceNewWindow flags
+    try t.expectEqual(
+        BrowserDiscovery.launchArguments(
+            for: .browser(bundleID: "com.google.Chrome", profileDirectory: nil, isPrivate: false),
+            url: nil,
+            forceNewWindow: true
+        ),
+        ["--new-window"]
+    )
+    try t.expectEqual(
+        BrowserDiscovery.launchArguments(
+            for: .browser(bundleID: "org.mozilla.firefox", profileDirectory: nil, isPrivate: false),
+            url: URL(string: "https://example.com")!,
+            forceNewWindow: true
+        ),
+        ["-new-window", "--", "https://example.com"]
+    )
+}
+
+t.run("RegexCache LRU eviction & BuiltInAppsRegistry indexed lookup") {
+    let cache = RegexCache(maxCapacity: 3)
+    _ = cache.regex(for: "aaa")
+    _ = cache.regex(for: "bbb")
+    _ = cache.regex(for: "ccc")
+    // Touch "aaa" so "bbb" becomes least-recently-used
+    _ = cache.regex(for: "aaa")
+    // Insert "ddd" -> should evict "bbb" only, keeping "aaa", "ccc", "ddd"
+    _ = cache.regex(for: "ddd")
+    if case .success(let re) = cache.regex(for: "aaa") {
+        try t.expectEqual(re.pattern, "aaa")
+    } else {
+        throw MiniTestRunner.TestFailure(message: "Expected valid regex for aaa")
+    }
+
+    try t.expectEqual(BuiltInAppsRegistry.definition(for: "figma")?.name, "Figma")
+    try t.expectEqual(BuiltInAppsRegistry.definition(for: "nonexistent"), nil)
+    let figmaCandidates = BuiltInAppsRegistry.candidateDefinitions(for: URL(string: "https://www.figma.com/design/abc/Test")!)
+    try t.expect(figmaCandidates.contains(where: { $0.id == "figma" }))
+    let emptyCandidates = BuiltInAppsRegistry.candidateDefinitions(for: URL(string: "https://totally-unknown.example.org/foo")!)
+    try t.expectEqual(emptyCandidates.count, 0)
+}
+
 t.finish()

@@ -67,18 +67,36 @@ public struct RouteDecision: Sendable {
 // MARK: - Pre-compiled Regex Cache
 
 public final class RegexCache: @unchecked Sendable {
-    private let lock = NSLock()
-    private var cache: [String: Result<NSRegularExpression, Error>] = [:]
+    private final class Node {
+        let key: String
+        let value: Result<NSRegularExpression, Error>
+        var prev: Node?
+        var next: Node?
 
-    public init() {}
+        init(key: String, value: Result<NSRegularExpression, Error>) {
+            self.key = key
+            self.value = value
+        }
+    }
+
+    private let lock = NSLock()
+    private let maxCapacity: Int
+    private var map: [String: Node] = [:]
+    private var head: Node? // Most recently used
+    private var tail: Node? // Least recently used
+
+    public init(maxCapacity: Int = 512) {
+        self.maxCapacity = max(1, maxCapacity)
+    }
 
     public func regex(for pattern: String) -> Result<NSRegularExpression, Error> {
         lock.lock()
-        if let existing = cache[pattern] {
-            lock.unlock()
-            return existing
+        defer { lock.unlock() }
+
+        if let existing = map[pattern] {
+            moveToHead(existing)
+            return existing.value
         }
-        lock.unlock()
 
         let compiled: Result<NSRegularExpression, Error>
         do {
@@ -88,19 +106,53 @@ public final class RegexCache: @unchecked Sendable {
             compiled = .failure(error)
         }
 
-        lock.lock()
-        if cache.count > 512 {
-            cache.removeAll(keepingCapacity: true)
+        let node = Node(key: pattern, value: compiled)
+        map[pattern] = node
+        insertAtHead(node)
+
+        if map.count > maxCapacity, let victim = tail {
+            removeNode(victim)
+            map.removeValue(forKey: victim.key)
         }
-        cache[pattern] = compiled
-        lock.unlock()
+
         return compiled
     }
 
     public func clear() {
         lock.lock()
-        cache.removeAll()
+        map.removeAll()
+        head = nil
+        tail = nil
         lock.unlock()
+    }
+
+    private func insertAtHead(_ node: Node) {
+        node.prev = nil
+        node.next = head
+        head?.prev = node
+        head = node
+        if tail == nil {
+            tail = node
+        }
+    }
+
+    private func removeNode(_ node: Node) {
+        node.prev?.next = node.next
+        node.next?.prev = node.prev
+        if head === node {
+            head = node.next
+        }
+        if tail === node {
+            tail = node.prev
+        }
+        node.prev = nil
+        node.next = nil
+    }
+
+    private func moveToHead(_ node: Node) {
+        guard head !== node else { return }
+        removeNode(node)
+        insertAtHead(node)
     }
 }
 
@@ -380,43 +432,45 @@ public final class RuleEngine: @unchecked Sendable {
         }
 
         // 7. Built-in Apps overrides
-        for appDef in BuiltInAppsRegistry.all {
-            guard let overrideDest = config.builtInAppOverrides[appDef.id],
-                  appDef.matches(url: workingURL) else {
-                continue
-            }
-            // Prevent loop back to the sending desktop app (e.g., Figma/Figma Beta)
-            if let src = context.sourceAppBundleID?.lowercased(),
-               appDef.candidateBundleIDs.contains(where: { $0.lowercased() == src }) {
-                trace.append("Built-in app '\(appDef.name)' skipped (link originated from \(src))")
-                continue
-            }
-            if case .app(let targetID) = overrideDest {
-                if !normalizedInstalled.isEmpty && !normalizedInstalled.contains(targetID.lowercased()) {
-                    trace.append("Built-in app '\(appDef.name)' target \(targetID) not installed; continuing")
+        if !config.builtInAppOverrides.isEmpty {
+            for appDef in BuiltInAppsRegistry.candidateDefinitions(for: workingURL) {
+                guard let overrideDest = config.builtInAppOverrides[appDef.id],
+                      appDef.matches(url: workingURL) else {
                     continue
                 }
-                let isNativeCandidate = appDef.candidateBundleIDs.contains { $0.lowercased() == targetID.lowercased() }
-                let outURL: URL
-                if isNativeCandidate {
-                    let rewritten = BuiltInAppsRegistry.rewriteURLForNativeApp(workingURL, appID: appDef.id)
-                    if rewritten != workingURL {
-                        trace.append("Built-in app '\(appDef.name)' scheme rewrite -> \(rewritten.absoluteString)")
+                // Prevent loop back to the sending desktop app (e.g., Figma/Figma Beta)
+                if let src = context.sourceAppBundleID?.lowercased(),
+                   appDef.candidateBundleIDs.contains(where: { $0.lowercased() == src }) {
+                    trace.append("Built-in app '\(appDef.name)' skipped (link originated from \(src))")
+                    continue
+                }
+                if case .app(let targetID) = overrideDest {
+                    if !normalizedInstalled.isEmpty && !normalizedInstalled.contains(targetID.lowercased()) {
+                        trace.append("Built-in app '\(appDef.name)' target \(targetID) not installed; continuing")
+                        continue
                     }
-                    outURL = rewritten
+                    let isNativeCandidate = appDef.candidateBundleIDs.contains { $0.lowercased() == targetID.lowercased() }
+                    let outURL: URL
+                    if isNativeCandidate {
+                        let rewritten = BuiltInAppsRegistry.rewriteURLForNativeApp(workingURL, appID: appDef.id)
+                        if rewritten != workingURL {
+                            trace.append("Built-in app '\(appDef.name)' scheme rewrite -> \(rewritten.absoluteString)")
+                        }
+                        outURL = rewritten
+                    } else {
+                        outURL = workingURL
+                    }
+                    trace.append("Matched built-in app '\(appDef.name)' -> \(targetID)")
+                    return finalize(url: outURL, destination: overrideDest, ruleName: "App: \(appDef.name)")
                 } else {
-                    outURL = workingURL
+                    var finalDest = overrideDest
+                    if finalDest == .prompt && context.isScreenLocked && config.prompt.skipWhenScreenLocked {
+                        trace.append("Screen locked -> skipping built-in prompt to Alternative destination")
+                        finalDest = config.alternativeDestination
+                    }
+                    trace.append("Matched built-in app '\(appDef.name)' -> \(finalDest.idKey)")
+                    return finalize(url: workingURL, destination: finalDest, ruleName: "App: \(appDef.name)")
                 }
-                trace.append("Matched built-in app '\(appDef.name)' -> \(targetID)")
-                return finalize(url: outURL, destination: overrideDest, ruleName: "App: \(appDef.name)")
-            } else {
-                var finalDest = overrideDest
-                if finalDest == .prompt && context.isScreenLocked && config.prompt.skipWhenScreenLocked {
-                    trace.append("Screen locked -> skipping built-in prompt to Alternative destination")
-                    finalDest = config.alternativeDestination
-                }
-                trace.append("Matched built-in app '\(appDef.name)' -> \(finalDest.idKey)")
-                return finalize(url: workingURL, destination: finalDest, ruleName: "App: \(appDef.name)")
             }
         }
 

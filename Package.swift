@@ -29,7 +29,6 @@ let package = Package(
             linkerSettings: [
                 .linkedFramework("AppKit"),
                 .linkedFramework("Carbon"),
-                .linkedFramework("CoreImage"),
                 .linkedFramework("ServiceManagement")
             ]
         ),

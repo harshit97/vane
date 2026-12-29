@@ -17,7 +17,7 @@ icon:
 	swift scripts/generate_icon.swift Resources/AppIcon.icns
 
 release:
-	swift build -c release
+	swift build -c release -Xswiftc -Osize -Xlinker -dead_strip
 	rm -rf $(BUNDLE)
 	mkdir -p $(BUNDLE)/Contents/MacOS $(BUNDLE)/Contents/Resources
 	cp $(RELEASE_BIN) $(BUNDLE)/Contents/MacOS/$(APP_NAME)

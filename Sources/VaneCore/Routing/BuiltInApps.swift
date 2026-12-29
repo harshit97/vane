@@ -236,8 +236,56 @@ public enum BuiltInAppsRegistry {
         )
     ]
 
+    private static let byID: [String: BuiltInAppDefinition] = {
+        var map: [String: BuiltInAppDefinition] = [:]
+        map.reserveCapacity(all.count)
+        for def in all {
+            map[def.id] = def
+        }
+        return map
+    }()
+
+    private static let orderByID: [String: Int] = {
+        var map: [String: Int] = [:]
+        map.reserveCapacity(all.count)
+        for (idx, def) in all.enumerated() {
+            map[def.id] = idx
+        }
+        return map
+    }()
+
+    private static let byDomain: [String: [BuiltInAppDefinition]] = {
+        var map: [String: [BuiltInAppDefinition]] = [:]
+        for def in all {
+            for domain in def.matchDomains {
+                map[domain.lowercased(), default: []].append(def)
+            }
+        }
+        return map
+    }()
+
     public static func definition(for id: String) -> BuiltInAppDefinition? {
-        all.first { $0.id == id }
+        byID[id]
+    }
+
+    /// Returns candidate built-in app definitions matching the URL's host suffixes, preserving registry order.
+    public static func candidateDefinitions(for url: URL) -> [BuiltInAppDefinition] {
+        guard let rawHost = url.host?.lowercased(), !rawHost.isEmpty else { return [] }
+        let host = rawHost.hasPrefix("www.") ? String(rawHost.dropFirst(4)) : rawHost
+
+        var candidates: [BuiltInAppDefinition] = []
+        var current = host[...]
+        while true {
+            if let defs = byDomain[String(current)] {
+                candidates.append(contentsOf: defs)
+            }
+            guard let dot = current.firstIndex(of: ".") else { break }
+            current = current[current.index(after: dot)...]
+        }
+        if candidates.count > 1 {
+            candidates.sort { (orderByID[$0.id] ?? 0) < (orderByID[$1.id] ?? 0) }
+        }
+        return candidates
     }
 
     /// Rewrites certain web URLs to their native desktop URL scheme when opening directly in that app.

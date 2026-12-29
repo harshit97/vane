@@ -13,19 +13,51 @@ public struct TransformOutcome: Sendable {
     }
 }
 
-/// Lazy-loaded JavaScriptCore URL transformer.
-/// Allocates zero JSContext memory until a user explicitly enables a JS transform script.
+/// Lazy-loaded JavaScriptCore URL transformer with per-execution context isolation,
+/// argument passing (no source interpolation), execution timeout watchdog, and idle VM release.
 public final class URLTransformer: @unchecked Sendable {
     private let lock = NSLock()
-    private var context: JSContext?
+    private let workerQueue = DispatchQueue(label: "dev.harshit.vane.js-transform", qos: .userInitiated)
+    private let ttlQueue = DispatchQueue(label: "dev.harshit.vane.js-ttl", qos: .utility)
 
-    public init() {}
+    private var virtualMachine: JSVirtualMachine?
+    private var idleReleaseWorkItem: DispatchWorkItem?
+    private var isWorkerBusy: Bool = false
 
-    /// Releases the JSContext when JS transforms are disabled, reclaiming memory immediately.
+    public let timeoutSeconds: TimeInterval
+    public let idleTTLSeconds: TimeInterval
+
+    public init(timeoutSeconds: TimeInterval = 0.5, idleTTLSeconds: TimeInterval = 60.0) {
+        self.timeoutSeconds = timeoutSeconds
+        self.idleTTLSeconds = idleTTLSeconds
+    }
+
+    /// Releases the JSVirtualMachine immediately, reclaiming JSC heap memory.
     public func releaseIfUnused() {
         lock.lock()
-        context = nil
+        idleReleaseWorkItem?.cancel()
+        idleReleaseWorkItem = nil
+        virtualMachine = nil
         lock.unlock()
+    }
+
+    private func scheduleIdleReleaseLocked() {
+        idleReleaseWorkItem?.cancel()
+        guard idleTTLSeconds > 0 else {
+            idleReleaseWorkItem = nil
+            return
+        }
+        let item = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            if !self.isWorkerBusy {
+                self.virtualMachine = nil
+            }
+            self.idleReleaseWorkItem = nil
+            self.lock.unlock()
+        }
+        idleReleaseWorkItem = item
+        ttlQueue.asyncAfter(deadline: .now() + idleTTLSeconds, execute: item)
     }
 
     public func transform(url: URL, script: String, sourceAppBundleID: String? = nil) -> TransformOutcome {
@@ -34,19 +66,126 @@ public final class URLTransformer: @unchecked Sendable {
             return TransformOutcome(url: url, changed: false)
         }
 
-        lock.lock()
-        defer { lock.unlock() }
+        let inputURLString = url.absoluteString
+        let sourceApp = sourceAppBundleID
 
-        let ctx: JSContext
-        if let existing = context {
-            ctx = existing
+        let vm: JSVirtualMachine
+        lock.lock()
+        if isWorkerBusy {
+            lock.unlock()
+            return TransformOutcome(
+                url: url,
+                changed: false,
+                errorMessage: "Transform worker is busy with a timed-out script"
+            )
+        }
+        isWorkerBusy = true
+        idleReleaseWorkItem?.cancel()
+        idleReleaseWorkItem = nil
+        if let existing = virtualMachine {
+            vm = existing
         } else {
-            guard let created = JSContext() else {
-                return TransformOutcome(url: url, changed: false, errorMessage: "Failed to initialize JSContext")
+            guard let created = JSVirtualMachine() else {
+                isWorkerBusy = false
+                lock.unlock()
+                return TransformOutcome(url: url, changed: false, errorMessage: "Failed to initialize JSVirtualMachine")
             }
-            created.evaluateScript(Self.urlPolyfillJS)
-            context = created
-            ctx = created
+            virtualMachine = created
+            vm = created
+        }
+        lock.unlock()
+
+        final class CallState: @unchecked Sendable {
+            let lock = NSLock()
+            var completedOutcome: TransformOutcome?
+            var timedOut: Bool = false
+        }
+
+        let state = CallState()
+        let semaphore = DispatchSemaphore(value: 0)
+
+        workerQueue.async { [weak self] in
+            let outcome = Self.evaluateIsolated(
+                virtualMachine: vm,
+                originalURL: url,
+                inputURLString: inputURLString,
+                script: trimmed,
+                sourceAppBundleID: sourceApp
+            )
+
+            let shouldReleaseVM: Bool
+            state.lock.lock()
+            state.completedOutcome = outcome
+            shouldReleaseVM = state.timedOut
+            state.lock.unlock()
+
+            if let self {
+                self.lock.lock()
+                self.isWorkerBusy = false
+                if shouldReleaseVM {
+                    self.virtualMachine = nil
+                } else {
+                    self.scheduleIdleReleaseLocked()
+                }
+                self.lock.unlock()
+            }
+            semaphore.signal()
+        }
+
+        let waitResult = semaphore.wait(timeout: .now() + timeoutSeconds)
+        if waitResult == .timedOut {
+            state.lock.lock()
+            state.timedOut = true
+            let lateOutcome = state.completedOutcome
+            state.lock.unlock()
+
+            if let lateOutcome {
+                return lateOutcome
+            }
+
+            lock.lock()
+            virtualMachine = nil
+            idleReleaseWorkItem?.cancel()
+            idleReleaseWorkItem = nil
+            lock.unlock()
+
+            return TransformOutcome(
+                url: url,
+                changed: false,
+                errorMessage: "Transform script timed out after \(String(format: "%.2f", timeoutSeconds))s"
+            )
+        }
+
+        state.lock.lock()
+        let outcome = state.completedOutcome ?? TransformOutcome(url: url, changed: false, errorMessage: "Transform execution failed")
+        state.lock.unlock()
+        return outcome
+    }
+
+    private static func evaluateIsolated(
+        virtualMachine: JSVirtualMachine,
+        originalURL: URL,
+        inputURLString: String,
+        script: String,
+        sourceAppBundleID: String?
+    ) -> TransformOutcome {
+        // Fresh JSContext per call guarantees complete global & Object.prototype isolation.
+        guard let ctx = JSContext(virtualMachine: virtualMachine) else {
+            return TransformOutcome(url: originalURL, changed: false, errorMessage: "Failed to initialize JSContext")
+        }
+
+        var polyfillError: String?
+        ctx.exceptionHandler = { _, exception in
+            polyfillError = exception?.toString() ?? "Polyfill evaluation failed"
+        }
+
+        ctx.evaluateScript(urlPolyfillJS)
+        if let err = polyfillError {
+            return TransformOutcome(url: originalURL, changed: false, errorMessage: "URL polyfill failed: \(err)")
+        }
+        guard ctx.objectForKeyedSubscript("URL")?.isUndefined == false,
+              ctx.objectForKeyedSubscript("URLSearchParams")?.isUndefined == false else {
+            return TransformOutcome(url: originalURL, changed: false, errorMessage: "URL polyfill did not initialize required globals")
         }
 
         var capturedError: String?
@@ -54,148 +193,253 @@ public final class URLTransformer: @unchecked Sendable {
             capturedError = exception?.toString() ?? "Unknown JavaScript error"
         }
 
-        let escapedURL = Self.jsStringLiteral(url.absoluteString)
-        let escapedSource = sourceAppBundleID.map(Self.jsStringLiteral) ?? "null"
-
-        let wrapped = """
-        (function() {
+        // Compile only the user script; pass URL and sourceApp as runtime arguments (zero interpolation).
+        let fnSource = """
+        (function(inputURL, sourceApp) {
+            "use strict";
             const $ = {
-                url: new URL(\(escapedURL)),
-                sourceApp: \(escapedSource)
+                url: new URL(inputURL),
+                sourceApp: sourceApp
             };
-            \(trimmed)
+            \(script)
             return $.url ? (typeof $.url === 'string' ? $.url : $.url.href) : null;
-        })();
+        })
         """
 
-        let result = ctx.evaluateScript(wrapped)
+        guard let fn = ctx.evaluateScript(fnSource),
+              capturedError == nil,
+              !fn.isUndefined,
+              !fn.isNull else {
+            return TransformOutcome(
+                url: originalURL,
+                changed: false,
+                errorMessage: capturedError ?? "Failed to compile transform script"
+            )
+        }
+
+        let sourceArg: Any = sourceAppBundleID ?? NSNull()
+        let result = fn.call(withArguments: [inputURLString, sourceArg])
         if let err = capturedError {
-            return TransformOutcome(url: url, changed: false, errorMessage: err)
+            return TransformOutcome(url: originalURL, changed: false, errorMessage: err)
         }
         guard let resultStr = result?.toString(),
               result?.isNull == false,
               result?.isUndefined == false,
               let newURL = URL(string: resultStr),
               newURL.scheme != nil else {
-            return TransformOutcome(url: url, changed: false, errorMessage: "Transform script did not produce a valid URL")
+            return TransformOutcome(url: originalURL, changed: false, errorMessage: "Transform script did not produce a valid URL")
         }
-        return TransformOutcome(url: newURL, changed: newURL.absoluteString != url.absoluteString)
-    }
-
-    private static func jsStringLiteral(_ str: String) -> String {
-        var out = "\""
-        for ch in str {
-            switch ch {
-            case "\\": out += "\\\\"
-            case "\"": out += "\\\""
-            case "\n": out += "\\n"
-            case "\r": out += "\\r"
-            case "\t": out += "\\t"
-            default: out.append(ch)
-            }
-        }
-        out += "\""
-        return out
+        return TransformOutcome(url: newURL, changed: newURL.absoluteString != originalURL.absoluteString)
     }
 
     /// Minimal WHATWG-compatible URL & URLSearchParams polyfill for JavaScriptCore.
-    private static let urlPolyfillJS = """
-    class URLSearchParams {
-        constructor(init = '') {
-            this._pairs = [];
-            if (typeof init === 'string') {
-                const s = init.startsWith('?') ? init.slice(1) : init;
-                if (s.length > 0) {
-                    for (const part of s.split('&')) {
-                        if (!part) continue;
-                        const idx = part.indexOf('=');
-                        if (idx === -1) {
-                            this._pairs.push([decodeURIComponent(part.replace(/\\+/g, ' ')), '']);
-                        } else {
-                            this._pairs.push([
-                                decodeURIComponent(part.slice(0, idx).replace(/\\+/g, ' ')),
-                                decodeURIComponent(part.slice(idx + 1).replace(/\\+/g, ' '))
-                            ]);
+    private static let urlPolyfillJS = #"""
+    (function() {
+        function _safeDecode(s) {
+            const replaced = String(s).replace(/\+/g, ' ');
+            try {
+                return decodeURIComponent(replaced);
+            } catch (_) {
+                return replaced;
+            }
+        }
+
+        function _encodeParam(s) {
+            return encodeURIComponent(String(s));
+        }
+
+        function _parseHostPort(raw) {
+            const s = String(raw);
+            if (s.startsWith('[')) {
+                const closeIdx = s.indexOf(']');
+                if (closeIdx >= 0) {
+                    const hostname = s.slice(0, closeIdx + 1);
+                    const rest = s.slice(closeIdx + 1);
+                    if (rest.startsWith(':')) {
+                        return { hostname, port: rest.slice(1) };
+                    }
+                    return { hostname, port: '' };
+                }
+            }
+            const colonIdx = s.lastIndexOf(':');
+            if (colonIdx >= 0) {
+                return { hostname: s.slice(0, colonIdx), port: s.slice(colonIdx + 1) };
+            }
+            return { hostname: s, port: '' };
+        }
+
+        function _makeIterator(items) {
+            let idx = 0;
+            return {
+                next() {
+                    if (idx < items.length) {
+                        return { value: items[idx++], done: false };
+                    }
+                    return { value: undefined, done: true };
+                },
+                [Symbol.iterator]() {
+                    return this;
+                }
+            };
+        }
+
+        class URLSearchParams {
+            constructor(init = '') {
+                this._pairs = [];
+                if (init instanceof URLSearchParams) {
+                    this._pairs = init._pairs.map(([k, v, hasEq]) => [k, v, hasEq]);
+                } else if (Array.isArray(init)) {
+                    for (const entry of init) {
+                        if (entry && entry.length >= 2) {
+                            this._pairs.push([String(entry[0]), String(entry[1]), true]);
+                        }
+                    }
+                } else if (init && typeof init === 'object') {
+                    for (const k of Object.keys(init)) {
+                        this._pairs.push([String(k), String(init[k]), true]);
+                    }
+                } else if (typeof init === 'string') {
+                    const s = init.startsWith('?') ? init.slice(1) : init;
+                    if (s.length > 0) {
+                        for (const part of s.split('&')) {
+                            if (!part) continue;
+                            const idx = part.indexOf('=');
+                            if (idx === -1) {
+                                this._pairs.push([_safeDecode(part), '', false]);
+                            } else {
+                                this._pairs.push([
+                                    _safeDecode(part.slice(0, idx)),
+                                    _safeDecode(part.slice(idx + 1)),
+                                    true
+                                ]);
+                            }
                         }
                     }
                 }
             }
-        }
-        get(name) { const p = this._pairs.find(([k]) => k === name); return p ? p[1] : null; }
-        getAll(name) { return this._pairs.filter(([k]) => k === name).map(([, v]) => v); }
-        has(name) { return this._pairs.some(([k]) => k === name); }
-        set(name, value) {
-            let replaced = false;
-            const out = [];
-            for (const pair of this._pairs) {
-                if (pair[0] === name) {
-                    if (!replaced) { out.push([name, String(value)]); replaced = true; }
-                } else {
-                    out.push(pair);
+            get size() { return this._pairs.length; }
+            get(name) {
+                const key = String(name);
+                const p = this._pairs.find(([k]) => k === key);
+                return p ? p[1] : null;
+            }
+            getAll(name) {
+                const key = String(name);
+                return this._pairs.filter(([k]) => k === key).map(([, v]) => v);
+            }
+            has(name) {
+                const key = String(name);
+                return this._pairs.some(([k]) => k === key);
+            }
+            set(name, value) {
+                const key = String(name);
+                const val = String(value);
+                let replaced = false;
+                const out = [];
+                for (const pair of this._pairs) {
+                    if (pair[0] === key) {
+                        if (!replaced) { out.push([key, val, true]); replaced = true; }
+                    } else {
+                        out.push(pair);
+                    }
+                }
+                if (!replaced) out.push([key, val, true]);
+                this._pairs = out;
+            }
+            append(name, value) { this._pairs.push([String(name), String(value), true]); }
+            delete(name) {
+                const key = String(name);
+                this._pairs = this._pairs.filter(([k]) => k !== key);
+            }
+            sort() {
+                this._pairs.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+            }
+            keys() { return _makeIterator(this._pairs.map(([k]) => k)); }
+            values() { return _makeIterator(this._pairs.map(([, v]) => v)); }
+            entries() { return _makeIterator(this._pairs.map(([k, v]) => [k, v])); }
+            [Symbol.iterator]() { return this.entries(); }
+            forEach(fn, thisArg) {
+                for (const [k, v] of this._pairs) {
+                    fn.call(thisArg, v, k, this);
                 }
             }
-            if (!replaced) out.push([name, String(value)]);
-            this._pairs = out;
-        }
-        append(name, value) { this._pairs.push([name, String(value)]); }
-        delete(name) { this._pairs = this._pairs.filter(([k]) => k !== name); }
-        keys() { return this._pairs.map(([k]) => k); }
-        entries() { return this._pairs.slice(); }
-        forEach(fn) { for (const [k, v] of this._pairs) fn(v, k, this); }
-        toString() {
-            return this._pairs.map(([k, v]) => encodeURIComponent(k) + '=' + encodeURIComponent(v)).join('&');
-        }
-    }
-
-    class URL {
-        constructor(input) {
-            const m = String(input).match(/^([a-zA-Z][a-zA-Z0-9+.-]*):(?:\\/\\/([^\\/?#]*))?([^?#]*)(?:\\?([^#]*))?(?:#(.*))?$/);
-            if (!m) throw new TypeError('Invalid URL: ' + input);
-            this.protocol = m[1].toLowerCase() + ':';
-            const authority = m[2] || '';
-            this._hasAuthority = String(input).includes('://');
-            const atIdx = authority.lastIndexOf('@');
-            const hostPort = atIdx >= 0 ? authority.slice(atIdx + 1) : authority;
-            const colonIdx = hostPort.lastIndexOf(':');
-            if (colonIdx >= 0 && !hostPort.endsWith(']')) {
-                this.hostname = hostPort.slice(0, colonIdx);
-                this.port = hostPort.slice(colonIdx + 1);
-            } else {
-                this.hostname = hostPort;
-                this.port = '';
+            toString() {
+                return this._pairs.map(([k, v, hasEq]) => {
+                    if (!hasEq && v === '') return _encodeParam(k);
+                    return _encodeParam(k) + '=' + _encodeParam(v);
+                }).join('&');
             }
-            this.pathname = m[3] || (this._hasAuthority ? '/' : '');
-            this._searchParams = new URLSearchParams(m[4] || '');
-            this.hash = m[5] !== undefined ? '#' + m[5] : '';
         }
-        get host() { return this.port ? this.hostname + ':' + this.port : this.hostname; }
-        set host(v) {
-            const idx = String(v).lastIndexOf(':');
-            if (idx >= 0) { this.hostname = v.slice(0, idx); this.port = v.slice(idx + 1); }
-            else { this.hostname = v; this.port = ''; }
+
+        class URL {
+            constructor(input) {
+                const m = String(input).match(/^([a-zA-Z][a-zA-Z0-9+.-]*):(?:\/\/([^\/?#]*))?([^?#]*)(?:\?([^#]*))?(?:#(.*))?$/);
+                if (!m) throw new TypeError('Invalid URL: ' + input);
+                this.protocol = m[1].toLowerCase() + ':';
+                this._hasAuthority = m[2] !== undefined;
+                const authority = m[2] || '';
+                const atIdx = authority.lastIndexOf('@');
+                let hostPort = authority;
+                if (atIdx >= 0) {
+                    const userinfo = authority.slice(0, atIdx);
+                    hostPort = authority.slice(atIdx + 1);
+                    const uColon = userinfo.indexOf(':');
+                    if (uColon >= 0) {
+                        this.username = userinfo.slice(0, uColon);
+                        this.password = userinfo.slice(uColon + 1);
+                    } else {
+                        this.username = userinfo;
+                        this.password = '';
+                    }
+                } else {
+                    this.username = '';
+                    this.password = '';
+                }
+                const parsed = _parseHostPort(hostPort);
+                this.hostname = parsed.hostname;
+                this.port = parsed.port;
+                this.pathname = m[3] || (this._hasAuthority ? '/' : '');
+                this._searchParams = new URLSearchParams(m[4] !== undefined ? m[4] : '');
+                this.hash = m[5] !== undefined ? '#' + m[5] : '';
+            }
+            get host() { return this.port ? this.hostname + ':' + this.port : this.hostname; }
+            set host(v) {
+                const parsed = _parseHostPort(v);
+                this.hostname = parsed.hostname;
+                this.port = parsed.port;
+            }
+            get origin() { return this._hasAuthority ? this.protocol + '//' + this.host : 'null'; }
+            get searchParams() { return this._searchParams; }
+            get search() {
+                const s = this._searchParams.toString();
+                return s ? '?' + s : '';
+            }
+            set search(v) { this._searchParams = new URLSearchParams(String(v || '')); }
+            get href() {
+                let userPart = '';
+                if (this.username || this.password) {
+                    userPart = this.username + (this.password ? ':' + this.password : '') + '@';
+                }
+                const auth = this._hasAuthority ? '//' + userPart + this.host : '';
+                return this.protocol + auth + this.pathname + this.search + this.hash;
+            }
+            set href(v) {
+                const next = new URL(v);
+                this.protocol = next.protocol;
+                this._hasAuthority = next._hasAuthority;
+                this.username = next.username;
+                this.password = next.password;
+                this.hostname = next.hostname;
+                this.port = next.port;
+                this.pathname = next.pathname;
+                this._searchParams = next._searchParams;
+                this.hash = next.hash;
+            }
+            toString() { return this.href; }
         }
-        get origin() { return this._hasAuthority ? this.protocol + '//' + this.host : 'null'; }
-        get searchParams() { return this._searchParams; }
-        get search() {
-            const s = this._searchParams.toString();
-            return s ? '?' + s : '';
-        }
-        set search(v) { this._searchParams = new URLSearchParams(String(v || '')); }
-        get href() {
-            const auth = this._hasAuthority ? '//' + this.host : '';
-            return this.protocol + auth + this.pathname + this.search + this.hash;
-        }
-        set href(v) {
-            const next = new URL(v);
-            this.protocol = next.protocol;
-            this._hasAuthority = next._hasAuthority;
-            this.hostname = next.hostname;
-            this.port = next.port;
-            this.pathname = next.pathname;
-            this._searchParams = next._searchParams;
-            this.hash = next.hash;
-        }
-        toString() { return this.href; }
-    }
-    """
+
+        Object.defineProperty(globalThis, 'URL', { value: URL, writable: false, configurable: false });
+        Object.defineProperty(globalThis, 'URLSearchParams', { value: URLSearchParams, writable: false, configurable: false });
+    })();
+    """#
 }

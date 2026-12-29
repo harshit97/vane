@@ -17,6 +17,13 @@ public final class LogAndHistoryWindowController: NSWindowController, NSWindowDe
     private let onCreateDomainRule: (String, Destination) -> Void
     public var onClose: (() -> Void)?
 
+    private static let dateFormatter: DateFormatter = {
+        let fmt = DateFormatter()
+        fmt.timeStyle = .medium
+        fmt.dateStyle = .none
+        return fmt
+    }()
+
     private var entries: [RoutingLogEntry] = []
     private let tableView = NSTableView()
     private let detailTextView = NSTextView()
@@ -186,10 +193,7 @@ public final class LogAndHistoryWindowController: NSWindowController, NSWindowDe
         let text: String
         switch id {
         case "time":
-            let fmt = DateFormatter()
-            fmt.timeStyle = .medium
-            fmt.dateStyle = .none
-            text = fmt.string(from: e.timestamp)
+            text = Self.dateFormatter.string(from: e.timestamp)
         case "url":
             text = e.finalURL
         case "source":

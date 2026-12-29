@@ -1,5 +1,4 @@
 import AppKit
-import CoreImage
 import Foundation
 import VaneCore
 
@@ -417,6 +416,7 @@ public final class PickerPanelController: NSObject {
 
         let cb = completion
         completion = nil
+        browserService.clearIconCache()
         if notify {
             cb?(.dismissed)
         }
@@ -715,19 +715,47 @@ public final class PickerPanelController: NSObject {
         return str
     }
 
-    /// Lazy CoreImage QR generator (allocates zero CoreImage state unless user clicks QR Code).
+    /// Pure-Swift QR code renderer (zero CoreImage / NSCIImageRep linkage).
     private static func generateQRCode(for string: String, size: CGFloat) -> NSImage? {
-        guard let data = string.data(using: .utf8),
-              let filter = CIFilter(name: "CIQRCodeGenerator") else { return nil }
-        filter.setValue(data, forKey: "inputMessage")
-        filter.setValue("M", forKey: "inputCorrectionLevel")
-        guard let output = filter.outputImage else { return nil }
-        let scaleX = size / output.extent.size.width
-        let scaleY = size / output.extent.size.height
-        let scaled = output.transformed(by: CGAffineTransform(scaleX: scaleX, y: scaleY))
-        let rep = NSCIImageRep(ciImage: scaled)
-        let img = NSImage(size: rep.size)
-        img.addRepresentation(rep)
-        return img
+        guard let matrix = QRCodeGenerator.generate(string, errorCorrection: .medium, quietZone: 4) else {
+            return nil
+        }
+        let modulesCount = matrix.totalSize
+        let scale = max(1, Int(floor(max(size, CGFloat(modulesCount)) * 2.0 / CGFloat(modulesCount))))
+        let pixelSize = modulesCount * scale
+
+        let colorSpace = CGColorSpaceCreateDeviceGray()
+        guard let ctx = CGContext(
+            data: nil,
+            width: pixelSize,
+            height: pixelSize,
+            bitsPerComponent: 8,
+            bytesPerRow: pixelSize,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.none.rawValue
+        ) else {
+            return nil
+        }
+
+        ctx.setAllowsAntialiasing(false)
+        ctx.setShouldAntialias(false)
+        ctx.interpolationQuality = .none
+
+        // Fill white background (includes quiet zone)
+        ctx.setFillColor(gray: 1.0, alpha: 1.0)
+        ctx.fill(CGRect(x: 0, y: 0, width: pixelSize, height: pixelSize))
+
+        // Draw crisp dark modules (flip Y so row 0 is at the top)
+        ctx.setFillColor(gray: 0.0, alpha: 1.0)
+        for row in 0..<matrix.size {
+            let y = (modulesCount - 1 - (row + matrix.quietZone)) * scale
+            for col in 0..<matrix.size where matrix[row, col] {
+                let x = (col + matrix.quietZone) * scale
+                ctx.fill(CGRect(x: x, y: y, width: scale, height: scale))
+            }
+        }
+
+        guard let cgImage = ctx.makeImage() else { return nil }
+        return NSImage(cgImage: cgImage, size: NSSize(width: size, height: size))
     }
 }
