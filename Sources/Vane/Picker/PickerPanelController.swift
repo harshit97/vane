@@ -207,6 +207,13 @@ private final class BrowserTileView: NSView {
         trackingAreaRef = area
     }
 
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        let local = convert(point, from: superview)
+        return bounds.contains(local) ? self : nil
+    }
+
     override func mouseEntered(with event: NSEvent) {
         onHover?(index)
     }
@@ -508,10 +515,11 @@ public final class PickerPanelController: NSObject {
 
         self.panel = panel
 
-        // Order onto the active Space first, then activate without .activateAllWindows
-        // so full-screen Spaces stay put while keyboard shortcuts work immediately.
+        // Order onto the active Space first, then force-activate (cooperative
+        // NSRunningApplication.current.activate() is ignored when another app is active
+        // on macOS 14+), so both clicks and keyboard shortcuts work immediately.
         panel.orderFrontRegardless()
-        NSRunningApplication.current.activate()
+        NSApp.activate(ignoringOtherApps: true)
         panel.makeKeyAndOrderFront(nil)
 
         installDismissMonitors(for: panel)
