@@ -1,11 +1,141 @@
 import AppKit
 import Foundation
+import ObjectiveC
 import VaneCore
 
-// MARK: - Native Grouped Settings Card & Row Helpers
+// MARK: - Closure-Backed Control Support
+
+private var actionTrampolineKey: UInt8 = 0
+
+@MainActor
+private final class ActionTrampoline: NSObject {
+    let handler: () -> Void
+
+    init(_ handler: @escaping () -> Void) {
+        self.handler = handler
+    }
+
+    @objc func invoke(_ sender: Any?) {
+        handler()
+    }
+}
+
+final class FlippedView: NSView {
+    override var isFlipped: Bool { true }
+}
+
+private final class AppearanceAwareCardBox: NSBox {
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyColors()
+    }
+
+    func applyColors() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            fillColor = NSColor.controlBackgroundColor.withAlphaComponent(0.65)
+            borderColor = NSColor.separatorColor.withAlphaComponent(0.45)
+        }
+    }
+}
+
+// MARK: - Native Grouped Settings Card & Control Helpers
 
 @MainActor
 enum SettingsUI {
+    static func bind(_ control: NSControl, _ handler: @escaping () -> Void) {
+        let trampoline = ActionTrampoline(handler)
+        control.target = trampoline
+        control.action = #selector(ActionTrampoline.invoke(_:))
+        objc_setAssociatedObject(control, &actionTrampolineKey, trampoline, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+    }
+
+    static func checkbox(isOn: Bool, title: String = "", onToggle: @escaping (Bool) -> Void) -> NSButton {
+        let btn = NSButton(checkboxWithTitle: title, target: nil, action: nil)
+        btn.state = isOn ? .on : .off
+        bind(btn) { [weak btn] in
+            guard let btn else { return }
+            onToggle(btn.state == .on)
+        }
+        return btn
+    }
+
+    static func button(
+        title: String,
+        controlSize: NSControl.ControlSize = .regular,
+        onClick: @escaping () -> Void
+    ) -> NSButton {
+        let btn = NSButton(title: title, target: nil, action: nil)
+        btn.bezelStyle = .rounded
+        btn.controlSize = controlSize
+        bind(btn, onClick)
+        return btn
+    }
+
+    static func popup(
+        titles: [String],
+        images: [NSImage?]? = nil,
+        selectedIndex: Int = 0,
+        controlSize: NSControl.ControlSize = .regular,
+        onSelect: @escaping (Int) -> Void
+    ) -> NSPopUpButton {
+        let pop = NSPopUpButton()
+        pop.controlSize = controlSize
+        for (idx, title) in titles.enumerated() {
+            pop.addItem(withTitle: title)
+            if let images, idx < images.count {
+                pop.lastItem?.image = images[idx]
+            }
+        }
+        if pop.numberOfItems > 0 {
+            pop.selectItem(at: max(0, min(selectedIndex, pop.numberOfItems - 1)))
+        }
+        bind(pop) { [weak pop] in
+            guard let pop else { return }
+            onSelect(pop.indexOfSelectedItem)
+        }
+        return pop
+    }
+
+    static func segmented(
+        labels: [String],
+        selectedIndex: Int,
+        onSelect: @escaping (Int) -> Void
+    ) -> NSSegmentedControl {
+        let seg = NSSegmentedControl(labels: labels, trackingMode: .selectOne, target: nil, action: nil)
+        if !labels.isEmpty {
+            seg.selectedSegment = max(0, min(selectedIndex, labels.count - 1))
+        }
+        bind(seg) { [weak seg] in
+            guard let seg else { return }
+            onSelect(seg.selectedSegment)
+        }
+        return seg
+    }
+
+    static func makeScrollable(
+        _ view: NSView,
+        insets: NSEdgeInsets = NSEdgeInsets(top: 16, left: 18, bottom: 16, right: 18)
+    ) -> NSScrollView {
+        view.translatesAutoresizingMaskIntoConstraints = false
+        let doc = FlippedView()
+        doc.translatesAutoresizingMaskIntoConstraints = false
+        doc.addSubview(view)
+
+        let scroll = NSScrollView()
+        scroll.documentView = doc
+        scroll.hasVerticalScroller = true
+        scroll.drawsBackground = false
+
+        NSLayoutConstraint.activate([
+            doc.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor),
+            view.topAnchor.constraint(equalTo: doc.topAnchor, constant: insets.top),
+            view.bottomAnchor.constraint(equalTo: doc.bottomAnchor, constant: -insets.bottom),
+            view.leadingAnchor.constraint(equalTo: doc.leadingAnchor, constant: insets.left),
+            view.trailingAnchor.constraint(equalTo: doc.trailingAnchor, constant: -insets.right)
+        ])
+        return scroll
+    }
+
     static func makeSectionHeader(_ title: String) -> NSTextField {
         let label = NSTextField(labelWithString: title)
         label.font = NSFont.systemFont(ofSize: 12.5, weight: .semibold)
@@ -15,12 +145,12 @@ enum SettingsUI {
     }
 
     static func makeCard(rows: [NSView]) -> NSView {
-        let card = NSView()
-        card.wantsLayer = true
-        card.layer?.cornerRadius = 10
-        card.layer?.backgroundColor = NSColor.controlBackgroundColor.withAlphaComponent(0.65).cgColor
-        card.layer?.borderWidth = 0.75
-        card.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.45).cgColor
+        let card = AppearanceAwareCardBox()
+        card.boxType = .custom
+        card.cornerRadius = 10
+        card.borderWidth = 0.75
+        card.contentViewMargins = .zero
+        card.applyColors()
         card.translatesAutoresizingMaskIntoConstraints = false
 
         let stack = NSStackView()
@@ -44,12 +174,13 @@ enum SettingsUI {
             }
         }
 
-        card.addSubview(stack)
+        let content = card.contentView ?? card
+        content.addSubview(stack)
         NSLayoutConstraint.activate([
-            stack.topAnchor.constraint(equalTo: card.topAnchor, constant: 2),
-            stack.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -2),
-            stack.leadingAnchor.constraint(equalTo: card.leadingAnchor),
-            stack.trailingAnchor.constraint(equalTo: card.trailingAnchor)
+            stack.topAnchor.constraint(equalTo: content.topAnchor, constant: 2),
+            stack.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -2),
+            stack.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: content.trailingAnchor)
         ])
         return card
     }
@@ -57,6 +188,7 @@ enum SettingsUI {
     static func makeRow(
         title: String,
         subtitle: String? = nil,
+        maxSubtitleLines: Int = 2,
         helpTooltip: String? = nil,
         trailing: NSView
     ) -> NSView {
@@ -78,7 +210,7 @@ enum SettingsUI {
             let subLabel = NSTextField(wrappingLabelWithString: subtitle)
             subLabel.font = NSFont.systemFont(ofSize: 11, weight: .regular)
             subLabel.textColor = .secondaryLabelColor
-            subLabel.maximumNumberOfLines = 2
+            subLabel.maximumNumberOfLines = maxSubtitleLines
             leftStack.addArrangedSubview(subLabel)
         }
 
@@ -167,8 +299,7 @@ enum SettingsUI {
         }
 
         // Standard browsers & profiles
-        let regularItems = browserService.catalog.filter { !$0.isPrivate }
-        for item in regularItems {
+        for item in browserService.catalog where !item.isPrivate {
             addItem(
                 title: item.displayName,
                 dest: item.destination,
@@ -177,7 +308,7 @@ enum SettingsUI {
         }
 
         // Private browsing section
-        let privateItems = browserService.catalog.filter { $0.isPrivate }
+        let privateItems = browserService.catalog.filter(\.isPrivate)
         if !privateItems.isEmpty {
             menu.addItem(.separator())
             let privHeader = NSMenuItem(title: "Private Browsing", action: nil, keyEquivalent: "")
@@ -201,17 +332,17 @@ enum SettingsUI {
             )
         }
 
-        if let selected,
-           let idx = menu.items.firstIndex(where: { ($0.representedObject as? DestinationBox)?.destination == selected }) {
-            return idx
+        guard let selected,
+              let idx = menu.items.firstIndex(where: { ($0.representedObject as? DestinationBox)?.destination == selected }) else {
+            return 0
         }
-        return 0
+        return idx
     }
 
     static func populateDestinationPopUp(
         _ popup: NSPopUpButton,
         browserService: BrowserService,
-        selected: Destination,
+        selected: Destination?,
         includePrompt: Bool = true,
         includeCopyURL: Bool = false,
         includeDefaultPlaceholder: String? = nil,
@@ -232,6 +363,19 @@ enum SettingsUI {
         }
         if popup.numberOfItems > 0 {
             popup.selectItem(at: min(selectedIndex, popup.numberOfItems - 1))
+        }
+    }
+
+    static func presentErrorSheet(on window: NSWindow?, title: String, message: String) {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = title
+        alert.informativeText = message
+        alert.addButton(withTitle: "OK")
+        if let window {
+            alert.beginSheetModal(for: window)
+        } else {
+            alert.runModal()
         }
     }
 }
@@ -345,8 +489,12 @@ final class LazyDestinationPopUpButton: NSPopUpButton, NSMenuDelegate {
 
 @MainActor
 final class ShortcutRecorderButton: NSButton {
+    private static weak var activeRecorder: ShortcutRecorderButton?
+
     private var isRecording = false
     private var monitor: Any?
+    private var resignKeyObserver: NSObjectProtocol?
+
     var spec: HotkeySpec? {
         didSet { updateTitle() }
     }
@@ -361,6 +509,7 @@ final class ShortcutRecorderButton: NSButton {
         action = #selector(toggleRecord)
         translatesAutoresizingMaskIntoConstraints = false
         widthAnchor.constraint(greaterThanOrEqualToConstant: 120).isActive = true
+        setAccessibilityHelp("Click to record a shortcut, or click the × on the right to clear it.")
         updateTitle()
     }
 
@@ -369,6 +518,16 @@ final class ShortcutRecorderButton: NSButton {
     deinit {
         if let m = monitor {
             NSEvent.removeMonitor(m)
+        }
+        if let obs = resignKeyObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil && isRecording {
+            stopRecording()
         }
     }
 
@@ -387,9 +546,36 @@ final class ShortcutRecorderButton: NSButton {
             stopRecording()
             return
         }
-        // If already set and user holds Option or clicks again, allow clear via Backspace/Esc or re-record
+
+        // Clicking the trailing ✕ clears the assigned shortcut directly.
+        if spec != nil, let event = NSApp.currentEvent, event.type == .leftMouseUp {
+            let localPt = convert(event.locationInWindow, from: nil)
+            if localPt.x >= bounds.maxX - 28 {
+                spec = nil
+                onChange?(nil)
+                return
+            }
+        }
+
+        if let other = Self.activeRecorder, other !== self {
+            other.stopRecording()
+        }
+        Self.activeRecorder = self
         isRecording = true
         updateTitle()
+
+        if let win = window {
+            resignKeyObserver = NotificationCenter.default.addObserver(
+                forName: NSWindow.didResignKeyNotification,
+                object: win,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.stopRecording()
+                }
+            }
+        }
+
         monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self else { return event }
             if event.keyCode == 53 { // Escape cancels
@@ -423,9 +609,16 @@ final class ShortcutRecorderButton: NSButton {
 
     private func stopRecording() {
         isRecording = false
+        if Self.activeRecorder === self {
+            Self.activeRecorder = nil
+        }
         if let m = monitor {
             NSEvent.removeMonitor(m)
             monitor = nil
+        }
+        if let obs = resignKeyObserver {
+            NotificationCenter.default.removeObserver(obs)
+            resignKeyObserver = nil
         }
         updateTitle()
     }
@@ -502,8 +695,9 @@ final class ScriptEditorSheetController: NSWindowController, NSWindowDelegate {
         testRow.translatesAutoresizingMaskIntoConstraints = false
 
         sampleURLField.placeholderString = "Sample URL to test"
-        let runBtn = NSButton(title: "Run", target: self, action: #selector(runTest))
-        runBtn.bezelStyle = .rounded
+        let runBtn = SettingsUI.button(title: "Run") { [weak self] in
+            self?.runTest()
+        }
         testRow.addArrangedSubview(sampleURLField)
         testRow.addArrangedSubview(runBtn)
 
@@ -515,11 +709,14 @@ final class ScriptEditorSheetController: NSWindowController, NSWindowDelegate {
         btnRow.orientation = .horizontal
         btnRow.spacing = 8
         btnRow.translatesAutoresizingMaskIntoConstraints = false
-        let cancelBtn = NSButton(title: "Cancel", target: self, action: #selector(cancelClicked))
+        let cancelBtn = SettingsUI.button(title: "Cancel") { [weak self] in
+            self?.dismissSheet(save: false)
+        }
         cancelBtn.keyEquivalent = "\u{1b}"
-        let saveBtn = NSButton(title: "Save", target: self, action: #selector(saveClicked))
+        let saveBtn = SettingsUI.button(title: "Save") { [weak self] in
+            self?.dismissSheet(save: true)
+        }
         saveBtn.keyEquivalent = "\r"
-        saveBtn.bezelStyle = .rounded
         btnRow.addArrangedSubview(NSView())
         btnRow.addArrangedSubview(cancelBtn)
         btnRow.addArrangedSubview(saveBtn)
@@ -555,7 +752,7 @@ final class ScriptEditorSheetController: NSWindowController, NSWindowDelegate {
         ])
     }
 
-    @objc private func runTest() {
+    private func runTest() {
         guard let url = URL(string: sampleURLField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)) else {
             outputLabel.textColor = .systemRed
             outputLabel.stringValue = "Invalid sample URL"
@@ -571,20 +768,13 @@ final class ScriptEditorSheetController: NSWindowController, NSWindowDelegate {
         }
     }
 
-    @objc private func cancelClicked() {
+    private func dismissSheet(save: Bool) {
         releaseJSContextIfNeeded()
-        if let parent = window?.sheetParent, let win = window {
-            parent.endSheet(win, returnCode: .cancel)
-        } else {
-            close()
+        if save {
+            onSave(scriptTextView.string)
         }
-    }
-
-    @objc private func saveClicked() {
-        releaseJSContextIfNeeded()
-        onSave(scriptTextView.string)
         if let parent = window?.sheetParent, let win = window {
-            parent.endSheet(win, returnCode: .OK)
+            parent.endSheet(win, returnCode: save ? .OK : .cancel)
         } else {
             close()
         }

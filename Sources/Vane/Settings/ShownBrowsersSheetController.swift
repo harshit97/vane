@@ -11,6 +11,7 @@ final class ShownBrowsersSheetController: NSWindowController {
 
     private var entries: [ShownBrowserEntry] = []
     private let stackView = NSStackView()
+    private let warningLabel = NSTextField(wrappingLabelWithString: "")
 
     init(configStore: ConfigStore, browserService: BrowserService, onDone: @escaping () -> Void) {
         self.configStore = configStore
@@ -42,18 +43,17 @@ final class ShownBrowsersSheetController: NSWindowController {
         header.maximumNumberOfLines = 2
         header.translatesAutoresizingMaskIntoConstraints = false
 
+        warningLabel.font = NSFont.systemFont(ofSize: 11, weight: .medium)
+        warningLabel.textColor = .systemOrange
+        warningLabel.isHidden = true
+        warningLabel.translatesAutoresizingMaskIntoConstraints = false
+
         stackView.orientation = .vertical
         stackView.alignment = .leading
         stackView.spacing = 6
         stackView.translatesAutoresizingMaskIntoConstraints = false
 
-        let docView = FlippedView()
-        docView.translatesAutoresizingMaskIntoConstraints = false
-        docView.addSubview(stackView)
-
-        let scroll = NSScrollView()
-        scroll.documentView = docView
-        scroll.hasVerticalScroller = true
+        let scroll = SettingsUI.makeScrollable(stackView, insets: NSEdgeInsets(top: 8, left: 8, bottom: 8, right: 8))
         scroll.borderType = .bezelBorder
         scroll.translatesAutoresizingMaskIntoConstraints = false
 
@@ -62,10 +62,12 @@ final class ShownBrowsersSheetController: NSWindowController {
         footer.spacing = 8
         footer.translatesAutoresizingMaskIntoConstraints = false
 
-        let addAppBtn = NSButton(title: "+ Add App…", target: self, action: #selector(addCustomApp))
-        addAppBtn.bezelStyle = .rounded
-        let doneBtn = NSButton(title: "Done", target: self, action: #selector(doneClicked))
-        doneBtn.bezelStyle = .rounded
+        let addAppBtn = SettingsUI.button(title: "+ Add App…") { [weak self] in
+            self?.addCustomApp()
+        }
+        let doneBtn = SettingsUI.button(title: "Done") { [weak self] in
+            self?.doneClicked()
+        }
         doneBtn.keyEquivalent = "\r"
 
         footer.addArrangedSubview(addAppBtn)
@@ -73,6 +75,7 @@ final class ShownBrowsersSheetController: NSWindowController {
         footer.addArrangedSubview(doneBtn)
 
         content.addSubview(header)
+        content.addSubview(warningLabel)
         content.addSubview(scroll)
         content.addSubview(footer)
 
@@ -81,16 +84,14 @@ final class ShownBrowsersSheetController: NSWindowController {
             header.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 16),
             header.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -16),
 
-            scroll.topAnchor.constraint(equalTo: header.bottomAnchor, constant: 10),
+            warningLabel.topAnchor.constraint(equalTo: header.bottomAnchor, constant: 4),
+            warningLabel.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 16),
+            warningLabel.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -16),
+
+            scroll.topAnchor.constraint(equalTo: warningLabel.bottomAnchor, constant: 8),
             scroll.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 16),
             scroll.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -16),
             scroll.bottomAnchor.constraint(equalTo: footer.topAnchor, constant: -12),
-
-            docView.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor),
-            stackView.topAnchor.constraint(equalTo: docView.topAnchor, constant: 8),
-            stackView.bottomAnchor.constraint(equalTo: docView.bottomAnchor, constant: -8),
-            stackView.leadingAnchor.constraint(equalTo: docView.leadingAnchor, constant: 8),
-            stackView.trailingAnchor.constraint(equalTo: docView.trailingAnchor, constant: -8),
 
             footer.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 16),
             footer.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -16),
@@ -105,9 +106,11 @@ final class ShownBrowsersSheetController: NSWindowController {
         }
 
         let catalogLookup = Dictionary(uniqueKeysWithValues: browserService.catalog.map { ($0.id, $0) })
+        let shortcutOptions = ["—"] + (UnicodeScalar("a").value...UnicodeScalar("z").value).compactMap { UnicodeScalar($0).map(String.init) }
 
         for (idx, entry) in entries.enumerated() {
             guard let item = catalogLookup[entry.id] else { continue }
+            let entryID = entry.id
 
             let row = NSStackView()
             row.orientation = .horizontal
@@ -115,9 +118,10 @@ final class ShownBrowsersSheetController: NSWindowController {
             row.spacing = 8
             row.translatesAutoresizingMaskIntoConstraints = false
 
-            let check = NSButton(checkboxWithTitle: "", target: self, action: #selector(toggleVisible(_:)))
-            check.state = entry.visible ? .on : .off
-            check.tag = idx
+            let check = SettingsUI.checkbox(isOn: entry.visible) { [weak self] on in
+                guard let i = self?.entries.firstIndex(where: { $0.id == entryID }) else { return }
+                self?.entries[i].visible = on
+            }
 
             let iconView = NSImageView()
             iconView.image = browserService.icon(for: entry.destination, size: 22, showProfileBadge: true)
@@ -132,34 +136,29 @@ final class ShownBrowsersSheetController: NSWindowController {
             label.lineBreakMode = .byTruncatingTail
             label.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
-            let keyPopup = NSPopUpButton()
-            keyPopup.controlSize = .small
-            keyPopup.tag = idx
-            keyPopup.target = self
-            keyPopup.action = #selector(shortcutChanged(_:))
-            keyPopup.addItem(withTitle: "—")
-            for scalar in UnicodeScalar("a").value...UnicodeScalar("z").value {
-                if let u = UnicodeScalar(scalar) {
-                    keyPopup.addItem(withTitle: String(u))
-                }
-            }
-            if let k = entry.shortcutKey?.lowercased(), !k.isEmpty {
-                keyPopup.selectItem(withTitle: k)
-            } else {
-                keyPopup.selectItem(at: 0)
+            let currentKey = entry.shortcutKey?.lowercased() ?? ""
+            let selectedIdx = shortcutOptions.firstIndex(of: currentKey) ?? 0
+            let keyPopup = SettingsUI.popup(
+                titles: shortcutOptions,
+                selectedIndex: selectedIdx,
+                controlSize: .small
+            ) { [weak self] sel in
+                guard let self, let i = self.entries.firstIndex(where: { $0.id == entryID }),
+                      sel >= 0 && sel < shortcutOptions.count else { return }
+                let title = shortcutOptions[sel]
+                self.entries[i].shortcutKey = (title == "—") ? nil : title
+                self.updateDuplicateShortcutWarning()
             }
             keyPopup.widthAnchor.constraint(equalToConstant: 56).isActive = true
 
-            let upBtn = NSButton(title: "↑", target: self, action: #selector(moveEntryUp(_:)))
-            upBtn.bezelStyle = .rounded
-            upBtn.controlSize = .small
-            upBtn.tag = idx
+            let upBtn = SettingsUI.button(title: "↑", controlSize: .small) { [weak self] in
+                self?.moveEntry(id: entryID, offset: -1)
+            }
             upBtn.isEnabled = idx > 0
 
-            let downBtn = NSButton(title: "↓", target: self, action: #selector(moveEntryDown(_:)))
-            downBtn.bezelStyle = .rounded
-            downBtn.controlSize = .small
-            downBtn.tag = idx
+            let downBtn = SettingsUI.button(title: "↓", controlSize: .small) { [weak self] in
+                self?.moveEntry(id: entryID, offset: 1)
+            }
             downBtn.isEnabled = idx < entries.count - 1
 
             row.addArrangedSubview(check)
@@ -172,43 +171,48 @@ final class ShownBrowsersSheetController: NSWindowController {
             stackView.addArrangedSubview(row)
             row.widthAnchor.constraint(equalTo: stackView.widthAnchor).isActive = true
         }
+
+        updateDuplicateShortcutWarning()
     }
 
-    @objc private func toggleVisible(_ sender: NSButton) {
-        let idx = sender.tag
-        guard idx < entries.count else { return }
-        entries[idx].visible = (sender.state == .on)
-    }
-
-    @objc private func shortcutChanged(_ sender: NSPopUpButton) {
-        let idx = sender.tag
-        guard idx < entries.count else { return }
-        let title = sender.titleOfSelectedItem ?? "—"
-        entries[idx].shortcutKey = (title == "—") ? nil : title
-    }
-
-    @objc private func moveEntryUp(_ sender: NSButton) {
-        let idx = sender.tag
-        guard idx > 0 && idx < entries.count else { return }
-        entries.swapAt(idx, idx - 1)
+    private func moveEntry(id: String, offset: Int) {
+        guard let i = entries.firstIndex(where: { $0.id == id }) else { return }
+        let target = i + offset
+        guard target >= 0 && target < entries.count else { return }
+        entries.swapAt(i, target)
         rebuildRows()
     }
 
-    @objc private func moveEntryDown(_ sender: NSButton) {
-        let idx = sender.tag
-        guard idx >= 0 && idx + 1 < entries.count else { return }
-        entries.swapAt(idx, idx + 1)
-        rebuildRows()
+    private func duplicateShortcutKeys() -> [String] {
+        var counts: [String: Int] = [:]
+        for entry in entries {
+            if let key = entry.shortcutKey?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !key.isEmpty {
+                counts[key, default: 0] += 1
+            }
+        }
+        return counts.filter { $0.value > 1 }.keys.sorted()
     }
 
-    @objc private func addCustomApp() {
+    private func updateDuplicateShortcutWarning() {
+        let dupes = duplicateShortcutKeys()
+        if dupes.isEmpty {
+            warningLabel.isHidden = true
+            warningLabel.stringValue = ""
+        } else {
+            warningLabel.isHidden = false
+            warningLabel.stringValue = "Duplicate shortcuts: \(dupes.joined(separator: ", ")). Only the first matching browser will respond."
+        }
+    }
+
+    private func addCustomApp() {
+        guard let win = window else { return }
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
         panel.allowedContentTypes = [.applicationBundle]
         panel.directoryURL = URL(fileURLWithPath: "/Applications")
-        panel.begin { [weak self] resp in
+        panel.beginSheetModal(for: win) { [weak self] resp in
             guard resp == .OK, let url = panel.url, let self else { return }
             self.configStore.update { cfg in
                 if !cfg.customAppPaths.contains(url.path) {
@@ -216,8 +220,13 @@ final class ShownBrowsersSheetController: NSWindowController {
                 }
             }
             self.browserService.refresh(customAppPaths: self.configStore.config.customAppPaths)
-            self.entries = self.browserService.reconciledShownBrowsers(config: self.configStore.config)
-            // Enable the newly added app
+
+            // Merge only newly discovered entries so unsaved toggles, shortcuts, and ordering are preserved.
+            let reconciled = self.browserService.reconciledShownBrowsers(config: self.configStore.config)
+            let existingIDs = Set(self.entries.map(\.id))
+            for newEntry in reconciled where !existingIDs.contains(newEntry.id) {
+                self.entries.append(newEntry)
+            }
             if let bid = Bundle(url: url)?.bundleIdentifier,
                let idx = self.entries.firstIndex(where: { $0.destination == .app(bundleID: bid) }) {
                 self.entries[idx].visible = true
@@ -226,7 +235,7 @@ final class ShownBrowsersSheetController: NSWindowController {
         }
     }
 
-    @objc private func doneClicked() {
+    private func doneClicked() {
         configStore.update { cfg in
             cfg.shownBrowsers = entries
         }
@@ -237,8 +246,4 @@ final class ShownBrowsersSheetController: NSWindowController {
             close()
         }
     }
-}
-
-final class FlippedView: NSView {
-    override var isFlipped: Bool { true }
 }

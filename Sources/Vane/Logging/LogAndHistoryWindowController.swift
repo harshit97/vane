@@ -11,7 +11,6 @@ public final class LogAndHistoryWindowController: NSWindowController, NSWindowDe
 
     private let mode: Mode
     private let historyStore: HistoryStore
-    private let browserService: BrowserService
     private let configStore: ConfigStore
     private let onReopen: (URL, Destination) -> Void
     private let onCreateDomainRule: (String, Destination) -> Void
@@ -27,18 +26,19 @@ public final class LogAndHistoryWindowController: NSWindowController, NSWindowDe
     private var entries: [RoutingLogEntry] = []
     private let tableView = NSTableView()
     private let detailTextView = NSTextView()
+    private var copyBtn: NSButton?
+    private var reopenBtn: NSButton?
+    private var createRuleBtn: NSButton?
 
     public init(
         mode: Mode,
         historyStore: HistoryStore,
-        browserService: BrowserService,
         configStore: ConfigStore,
         onReopen: @escaping (URL, Destination) -> Void,
         onCreateDomainRule: @escaping (String, Destination) -> Void
     ) {
         self.mode = mode
         self.historyStore = historyStore
-        self.browserService = browserService
         self.configStore = configStore
         self.onReopen = onReopen
         self.onCreateDomainRule = onCreateDomainRule
@@ -68,6 +68,10 @@ public final class LogAndHistoryWindowController: NSWindowController, NSWindowDe
     }
 
     public func windowWillClose(_ notification: Notification) {
+        entries = []
+        tableView.dataSource = nil
+        tableView.delegate = nil
+        window?.delegate = nil
         onClose?()
     }
 
@@ -80,24 +84,18 @@ public final class LogAndHistoryWindowController: NSWindowController, NSWindowDe
         split.translatesAutoresizingMaskIntoConstraints = false
 
         // Top table
-        let colTime = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("time"))
-        colTime.title = "Time"
-        colTime.width = 76
-        let colURL = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("url"))
-        colURL.title = "URL"
-        colURL.width = 270
-        let colSource = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("source"))
-        colSource.title = "Source"
-        colSource.width = 130
-        let colDest = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("dest"))
-        colDest.title = "Destination"
-        colDest.width = 140
-        let colTimeUs = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("us"))
-        colTimeUs.title = "Latency"
-        colTimeUs.width = 64
-
-        for c in [colTime, colURL, colSource, colDest, colTimeUs] {
-            tableView.addTableColumn(c)
+        let columns: [(id: String, title: String, width: CGFloat)] = [
+            ("time", "Time", 76),
+            ("url", "URL", 270),
+            ("source", "Source", 130),
+            ("dest", "Destination", 140),
+            ("us", "Latency", 64)
+        ]
+        for spec in columns {
+            let col = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(spec.id))
+            col.title = spec.title
+            col.width = spec.width
+            tableView.addTableColumn(col)
         }
         tableView.dataSource = self
         tableView.delegate = self
@@ -128,14 +126,19 @@ public final class LogAndHistoryWindowController: NSWindowController, NSWindowDe
         bar.spacing = 8
         bar.translatesAutoresizingMaskIntoConstraints = false
 
-        let copyBtn = NSButton(title: "Copy URL", target: self, action: #selector(copySelected))
-        let reopenBtn = NSButton(title: "Reopen with Prompt", target: self, action: #selector(reopenSelected))
-        let clearBtn = NSButton(title: mode == .log ? "Clear Log" : "Clear History", target: self, action: #selector(clearAll))
-        let spacer = NSView()
-        bar.addArrangedSubview(copyBtn)
-        bar.addArrangedSubview(reopenBtn)
-        bar.addArrangedSubview(spacer)
-        bar.addArrangedSubview(clearBtn)
+        let copy = SettingsUI.button(title: "Copy URL") { [weak self] in self?.copySelected() }
+        let reopen = SettingsUI.button(title: "Reopen with Prompt") { [weak self] in self?.reopenSelected() }
+        let createRule = SettingsUI.button(title: "Rule for Domain") { [weak self] in self?.createRuleForSelected() }
+        let clear = SettingsUI.button(title: mode == .log ? "Clear Log" : "Clear History") { [weak self] in self?.clearAll() }
+        self.copyBtn = copy
+        self.reopenBtn = reopen
+        self.createRuleBtn = createRule
+
+        bar.addArrangedSubview(copy)
+        bar.addArrangedSubview(reopen)
+        bar.addArrangedSubview(createRule)
+        bar.addArrangedSubview(NSView())
+        bar.addArrangedSubview(clear)
 
         content.addSubview(split)
         content.addSubview(bar)
@@ -151,20 +154,35 @@ public final class LogAndHistoryWindowController: NSWindowController, NSWindowDe
             bar.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -10)
         ])
 
-        DispatchQueue.main.async {
-            split.setPosition(260, ofDividerAt: 0)
-        }
+        // Lay out synchronously so the divider opens at the right height with zero first-frame flash.
+        content.layoutSubtreeIfNeeded()
+        split.adjustSubviews()
+        split.setPosition(260, ofDividerAt: 0)
+    }
+
+    private func selectedEntry() -> RoutingLogEntry? {
+        let row = tableView.selectedRow
+        guard row >= 0, row < entries.count else { return nil }
+        return entries[row]
     }
 
     private func updateDetail() {
-        let row = tableView.selectedRow
-        guard row >= 0, row < entries.count else {
+        guard let e = selectedEntry() else {
+            copyBtn?.isEnabled = false
+            reopenBtn?.isEnabled = false
+            createRuleBtn?.isEnabled = false
             detailTextView.string = entries.isEmpty
                 ? "No routed links recorded yet."
                 : "Select a row to inspect routing trace, URL transforms, and latency."
             return
         }
-        let e = entries[row]
+
+        let url = URL(string: e.finalURL)
+        let dest = Self.parseDestination(idKey: e.destinationKey)
+        copyBtn?.isEnabled = (url != nil)
+        reopenBtn?.isEnabled = (url != nil)
+        createRuleBtn?.isEnabled = (url?.host?.isEmpty == false && dest != nil && dest != .prompt)
+
         var lines: [String] = [
             "Original URL : \(e.originalURL)",
             "Final URL    : \(e.finalURL)",
@@ -224,20 +242,61 @@ public final class LogAndHistoryWindowController: NSWindowController, NSWindowDe
 
     // MARK: - Actions
 
-    @objc private func copySelected() {
-        let row = tableView.selectedRow
-        guard row >= 0, row < entries.count else { return }
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(entries[row].finalURL, forType: .string)
+    private func copySelected() {
+        guard let e = selectedEntry() else { return }
+        let formatted: String
+        if let url = URL(string: e.finalURL) {
+            formatted = BrowserLauncher.formattedCopyString(for: url, extras: configStore.config.extras)
+        } else {
+            formatted = e.finalURL
+        }
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(formatted, forType: .string)
     }
 
-    @objc private func reopenSelected() {
-        let row = tableView.selectedRow
-        guard row >= 0, row < entries.count, let url = URL(string: entries[row].finalURL) else { return }
+    private func reopenSelected() {
+        guard let e = selectedEntry(), let url = URL(string: e.finalURL) else { return }
         onReopen(url, .prompt)
     }
 
-    @objc private func clearAll() {
+    private func createRuleForSelected() {
+        guard let e = selectedEntry(),
+              let host = URL(string: e.finalURL)?.host?.lowercased(),
+              !host.isEmpty,
+              let dest = Self.parseDestination(idKey: e.destinationKey),
+              dest != .prompt else { return }
+        let domain = host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
+        onCreateDomainRule(domain, dest)
+    }
+
+    private static func parseDestination(idKey: String) -> Destination? {
+        if idKey == "prompt" { return .prompt }
+        if idKey == "copyURL" { return .copyURL }
+        if idKey.hasPrefix("shortcut:") {
+            return .shortcut(name: String(idKey.dropFirst("shortcut:".count)))
+        }
+        if idKey.hasPrefix("app:") {
+            return .app(bundleID: String(idKey.dropFirst("app:".count)))
+        }
+        if idKey.hasPrefix("browser:") {
+            let parts = idKey.dropFirst("browser:".count).split(separator: ":", omittingEmptySubsequences: false).map(String.init)
+            guard parts.count >= 2 else { return nil }
+            let bundleID = parts[0]
+            let decodedProfile = parts[1]
+                .replacingOccurrences(of: "%3A", with: ":")
+                .replacingOccurrences(of: "%25", with: "%")
+            let isPrivate = parts.count >= 3 && parts[2] == "private"
+            return .browser(
+                bundleID: bundleID,
+                profileDirectory: decodedProfile.isEmpty ? nil : decodedProfile,
+                isPrivate: isPrivate
+            )
+        }
+        return nil
+    }
+
+    private func clearAll() {
         if mode == .log {
             historyStore.clearLogs()
         } else {

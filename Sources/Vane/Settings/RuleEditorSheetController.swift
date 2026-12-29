@@ -5,9 +5,22 @@ import VaneCore
 
 @MainActor
 final class RuleEditorSheetController: NSWindowController, NSTextFieldDelegate {
+    private struct EditableMatcher {
+        let id = UUID()
+        var matcher: URLMatcher
+    }
+
+    private struct EditableSourceApp {
+        let id = UUID()
+        var bundleID: String
+    }
+
     private let browserService: BrowserService
     private let ruleEngine: RuleEngine
     private var rule: RoutingRule
+    private var editableMatchers: [EditableMatcher]
+    private var editableSourceApps: [EditableSourceApp]
+    private var matcherFieldsByID: [UUID: NSTextField] = [:]
     private let onSave: (RoutingRule) -> Void
 
     private let nameField = NSTextField()
@@ -17,11 +30,11 @@ final class RuleEditorSheetController: NSWindowController, NSTextFieldDelegate {
     private let matchersStack = NSStackView()
     private let sourceAppsStack = NSStackView()
 
-    private let bgCheck = NSButton(checkboxWithTitle: "Open in background", target: nil, action: nil)
-    private let newWinCheck = NSButton(checkboxWithTitle: "Force new window", target: nil, action: nil)
-    private let airDropCheck = NSButton(checkboxWithTitle: "Run only when coming from AirDrop", target: nil, action: nil)
+    private let bgCheck = NSButton(checkboxWithTitle: "", target: nil, action: nil)
+    private let newWinCheck = NSButton(checkboxWithTitle: "", target: nil, action: nil)
+    private let airDropCheck = NSButton(checkboxWithTitle: "", target: nil, action: nil)
     private let runOrderPopup = NSPopUpButton()
-    private let transformCheck = NSButton(checkboxWithTitle: "Transform URL (JavaScript)", target: nil, action: nil)
+    private let transformCheck = NSButton(checkboxWithTitle: "", target: nil, action: nil)
     private var activeScriptSheet: ScriptEditorSheetController?
 
     init(
@@ -31,6 +44,8 @@ final class RuleEditorSheetController: NSWindowController, NSTextFieldDelegate {
         onSave: @escaping (RoutingRule) -> Void
     ) {
         self.rule = rule
+        self.editableMatchers = rule.urlMatchers.map { EditableMatcher(matcher: $0) }
+        self.editableSourceApps = rule.sourceApps.map { EditableSourceApp(bundleID: $0) }
         self.browserService = browserService
         self.ruleEngine = ruleEngine
         self.onSave = onSave
@@ -86,9 +101,12 @@ final class RuleEditorSheetController: NSWindowController, NSTextFieldDelegate {
         mHeaderRow.orientation = .horizontal
         mHeaderRow.translatesAutoresizingMaskIntoConstraints = false
         let mTitle = SettingsUI.makeSectionHeader("URL Matchers (matches if ANY pattern matches)")
-        let addMatcherBtn = NSButton(title: "+ Add Matcher", target: self, action: #selector(addMatcher))
-        addMatcherBtn.bezelStyle = .rounded
-        addMatcherBtn.controlSize = .small
+        let addMatcherBtn = SettingsUI.button(title: "+ Add Matcher", controlSize: .small) { [weak self] in
+            guard let self else { return }
+            self.editableMatchers.append(EditableMatcher(matcher: URLMatcher(kind: .domain, pattern: "")))
+            self.rebuildMatchersUI()
+            self.updateLiveSampleTest()
+        }
         mHeaderRow.addArrangedSubview(mTitle)
         mHeaderRow.addArrangedSubview(NSView())
         mHeaderRow.addArrangedSubview(addMatcherBtn)
@@ -126,9 +144,9 @@ final class RuleEditorSheetController: NSWindowController, NSTextFieldDelegate {
         sHeaderRow.orientation = .horizontal
         sHeaderRow.translatesAutoresizingMaskIntoConstraints = false
         let sTitle = SettingsUI.makeSectionHeader("Source Apps (optional — AND with URL Matchers)")
-        let addSourceBtn = NSButton(title: "+ Add Source App", target: self, action: #selector(addSourceApp))
-        addSourceBtn.bezelStyle = .rounded
-        addSourceBtn.controlSize = .small
+        let addSourceBtn = SettingsUI.button(title: "+ Add Source App", controlSize: .small) { [weak self] in
+            self?.addSourceApp()
+        }
         sHeaderRow.addArrangedSubview(sTitle)
         sHeaderRow.addArrangedSubview(NSView())
         sHeaderRow.addArrangedSubview(addSourceBtn)
@@ -157,9 +175,9 @@ final class RuleEditorSheetController: NSWindowController, NSTextFieldDelegate {
             runOrderPopup.selectItem(at: idx)
         }
 
-        let editScriptBtn = NSButton(title: "Edit Script…", target: self, action: #selector(editRuleScript))
-        editScriptBtn.bezelStyle = .rounded
-        editScriptBtn.controlSize = .small
+        let editScriptBtn = SettingsUI.button(title: "Edit Script…", controlSize: .small) { [weak self] in
+            self?.editRuleScript()
+        }
         let transformRowTrailing = NSStackView(views: [transformCheck, editScriptBtn])
         transformRowTrailing.spacing = 8
 
@@ -170,22 +188,10 @@ final class RuleEditorSheetController: NSWindowController, NSTextFieldDelegate {
             SettingsUI.makeRow(title: "Run", subtitle: "Priority relative to built-in Apps rules", trailing: runOrderPopup),
             SettingsUI.makeRow(title: "Transform URL", subtitle: "Run JavaScript after this rule matches", trailing: transformRowTrailing)
         ])
-        bgCheck.title = ""
-        newWinCheck.title = ""
-        airDropCheck.title = ""
-        transformCheck.title = ""
         mainStack.addArrangedSubview(advCard)
         advCard.widthAnchor.constraint(equalTo: mainStack.widthAnchor).isActive = true
 
-        // Scrollable container
-        let doc = FlippedView()
-        doc.translatesAutoresizingMaskIntoConstraints = false
-        doc.addSubview(mainStack)
-
-        let scroll = NSScrollView()
-        scroll.documentView = doc
-        scroll.hasVerticalScroller = true
-        scroll.drawsBackground = false
+        let scroll = SettingsUI.makeScrollable(mainStack, insets: NSEdgeInsets(top: 4, left: 2, bottom: 12, right: 2))
         scroll.translatesAutoresizingMaskIntoConstraints = false
 
         // Footer Cancel / Save
@@ -193,10 +199,13 @@ final class RuleEditorSheetController: NSWindowController, NSTextFieldDelegate {
         footer.orientation = .horizontal
         footer.spacing = 8
         footer.translatesAutoresizingMaskIntoConstraints = false
-        let cancelBtn = NSButton(title: "Cancel", target: self, action: #selector(cancelClicked))
+        let cancelBtn = SettingsUI.button(title: "Cancel") { [weak self] in
+            self?.dismissSheet(save: false)
+        }
         cancelBtn.keyEquivalent = "\u{1b}"
-        let saveBtn = NSButton(title: "Save", target: self, action: #selector(saveClicked))
-        saveBtn.bezelStyle = .rounded
+        let saveBtn = SettingsUI.button(title: "Save") { [weak self] in
+            self?.saveClicked()
+        }
         saveBtn.keyEquivalent = "\r"
         footer.addArrangedSubview(NSView())
         footer.addArrangedSubview(cancelBtn)
@@ -211,12 +220,6 @@ final class RuleEditorSheetController: NSWindowController, NSTextFieldDelegate {
             scroll.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -14),
             scroll.bottomAnchor.constraint(equalTo: footer.topAnchor, constant: -10),
 
-            doc.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor),
-            mainStack.topAnchor.constraint(equalTo: doc.topAnchor, constant: 4),
-            mainStack.bottomAnchor.constraint(equalTo: doc.bottomAnchor, constant: -12),
-            mainStack.leadingAnchor.constraint(equalTo: doc.leadingAnchor, constant: 2),
-            mainStack.trailingAnchor.constraint(equalTo: doc.trailingAnchor, constant: -2),
-
             footer.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 16),
             footer.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -16),
             footer.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -12)
@@ -224,12 +227,13 @@ final class RuleEditorSheetController: NSWindowController, NSTextFieldDelegate {
     }
 
     private func rebuildMatchersUI() {
+        matcherFieldsByID.removeAll()
         for sub in matchersStack.arrangedSubviews {
             matchersStack.removeArrangedSubview(sub)
             sub.removeFromSuperview()
         }
 
-        if rule.urlMatchers.isEmpty {
+        if editableMatchers.isEmpty {
             let empty = NSTextField(labelWithString: "No URL matchers — add a pattern or match by Source App.")
             empty.font = NSFont.systemFont(ofSize: 11.5)
             empty.textColor = .tertiaryLabelColor
@@ -237,35 +241,42 @@ final class RuleEditorSheetController: NSWindowController, NSTextFieldDelegate {
             return
         }
 
-        for (idx, matcher) in rule.urlMatchers.enumerated() {
+        let kinds = URLMatcherKind.allCases
+        for item in editableMatchers {
+            let rowID = item.id
+            let matcher = item.matcher
+
             let row = NSStackView()
             row.orientation = .horizontal
             row.spacing = 6
             row.translatesAutoresizingMaskIntoConstraints = false
 
-            let kindPopup = NSPopUpButton()
-            kindPopup.controlSize = .small
-            kindPopup.tag = idx
-            kindPopup.target = self
-            kindPopup.action = #selector(matcherKindChanged(_:))
-            for k in URLMatcherKind.allCases {
-                kindPopup.addItem(withTitle: k.displayName)
-            }
-            if let kIdx = URLMatcherKind.allCases.firstIndex(of: matcher.kind) {
-                kindPopup.selectItem(at: kIdx)
+            let patField = NSTextField(string: matcher.pattern)
+            patField.placeholderString = Self.placeholder(for: matcher.kind)
+            patField.font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
+            patField.delegate = self
+            matcherFieldsByID[rowID] = patField
+
+            let kindPopup = SettingsUI.popup(
+                titles: kinds.map(\.displayName),
+                selectedIndex: kinds.firstIndex(of: matcher.kind) ?? 0,
+                controlSize: .small
+            ) { [weak self, weak patField] sel in
+                guard let self, sel >= 0 && sel < kinds.count,
+                      let idx = self.editableMatchers.firstIndex(where: { $0.id == rowID }) else { return }
+                let newKind = kinds[sel]
+                self.editableMatchers[idx].matcher.kind = newKind
+                patField?.placeholderString = Self.placeholder(for: newKind)
+                self.updateLiveSampleTest()
             }
             kindPopup.widthAnchor.constraint(equalToConstant: 170).isActive = true
 
-            let patField = NSTextField(string: matcher.pattern)
-            patField.placeholderString = matcher.kind == .regex ? "^github\\.com/org/.*" : "example.com"
-            patField.font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
-            patField.tag = 1000 + idx
-            patField.delegate = self
-
-            let delBtn = NSButton(title: "✕", target: self, action: #selector(removeMatcher(_:)))
-            delBtn.bezelStyle = .rounded
-            delBtn.controlSize = .small
-            delBtn.tag = idx
+            let delBtn = SettingsUI.button(title: "✕", controlSize: .small) { [weak self] in
+                guard let self else { return }
+                self.editableMatchers.removeAll { $0.id == rowID }
+                self.rebuildMatchersUI()
+                self.updateLiveSampleTest()
+            }
 
             row.addArrangedSubview(kindPopup)
             row.addArrangedSubview(patField)
@@ -281,7 +292,7 @@ final class RuleEditorSheetController: NSWindowController, NSTextFieldDelegate {
             sub.removeFromSuperview()
         }
 
-        if rule.sourceApps.isEmpty {
+        if editableSourceApps.isEmpty {
             let empty = NSTextField(labelWithString: "Any source app")
             empty.font = NSFont.systemFont(ofSize: 11.5)
             empty.textColor = .tertiaryLabelColor
@@ -289,7 +300,10 @@ final class RuleEditorSheetController: NSWindowController, NSTextFieldDelegate {
             return
         }
 
-        for (idx, bid) in rule.sourceApps.enumerated() {
+        for item in editableSourceApps {
+            let rowID = item.id
+            let bid = item.bundleID
+
             let row = NSStackView()
             row.orientation = .horizontal
             row.spacing = 8
@@ -299,10 +313,11 @@ final class RuleEditorSheetController: NSWindowController, NSTextFieldDelegate {
                 .deletingPathExtension().lastPathComponent ?? bid
             let label = NSTextField(labelWithString: "\(appName) (\(bid))")
             label.font = NSFont.systemFont(ofSize: 12)
-            let delBtn = NSButton(title: "Remove", target: self, action: #selector(removeSourceApp(_:)))
-            delBtn.bezelStyle = .rounded
-            delBtn.controlSize = .small
-            delBtn.tag = idx
+            let delBtn = SettingsUI.button(title: "Remove", controlSize: .small) { [weak self] in
+                guard let self else { return }
+                self.editableSourceApps.removeAll { $0.id == rowID }
+                self.rebuildSourceAppsUI()
+            }
 
             row.addArrangedSubview(label)
             row.addArrangedSubview(NSView())
@@ -316,11 +331,9 @@ final class RuleEditorSheetController: NSWindowController, NSTextFieldDelegate {
         guard let tf = obj.object as? NSTextField else { return }
         if tf === sampleURLField {
             rule.sampleURL = tf.stringValue
-        } else if tf.tag >= 1000 {
-            let idx = tf.tag - 1000
-            if idx < rule.urlMatchers.count {
-                rule.urlMatchers[idx].pattern = tf.stringValue
-            }
+        } else if let (rowID, _) = matcherFieldsByID.first(where: { $0.value === tf }),
+                  let idx = editableMatchers.firstIndex(where: { $0.id == rowID }) {
+            editableMatchers[idx].matcher.pattern = tf.stringValue
         }
         updateLiveSampleTest()
     }
@@ -332,75 +345,62 @@ final class RuleEditorSheetController: NSWindowController, NSTextFieldDelegate {
             matchStatusBadge.stringValue = "Enter full URL"
             return
         }
-        if rule.urlMatchers.isEmpty {
+        if editableMatchers.isEmpty {
             matchStatusBadge.textColor = .secondaryLabelColor
             matchStatusBadge.stringValue = "No URL matchers"
             return
         }
-        for m in rule.urlMatchers where m.kind == .regex && !m.pattern.isEmpty {
-            if let err = ruleEngine.validateRegex(m.pattern) {
-                matchStatusBadge.textColor = .systemOrange
-                matchStatusBadge.stringValue = "Invalid regex: \(err)"
-                return
+
+        var invalidErrors: [String] = []
+        var matchedAny = false
+        for item in editableMatchers {
+            let m = item.matcher
+            if m.kind == .regex && !m.pattern.isEmpty, let err = ruleEngine.validateRegex(m.pattern) {
+                invalidErrors.append(err)
+                continue
+            }
+            if ruleEngine.matches(matcher: m, url: url) {
+                matchedAny = true
             }
         }
-        let matched = rule.urlMatchers.contains { ruleEngine.matches(matcher: $0, url: url) }
-        if matched {
-            matchStatusBadge.textColor = .systemGreen
-            matchStatusBadge.stringValue = "✓ Matches"
+
+        if matchedAny {
+            if invalidErrors.isEmpty {
+                matchStatusBadge.textColor = .systemGreen
+                matchStatusBadge.stringValue = "✓ Matches"
+            } else {
+                matchStatusBadge.textColor = .systemOrange
+                let noun = invalidErrors.count == 1 ? "regex" : "regexes"
+                matchStatusBadge.stringValue = "✓ Matches (\(invalidErrors.count) invalid \(noun))"
+            }
+        } else if let firstError = invalidErrors.first {
+            matchStatusBadge.textColor = .systemOrange
+            matchStatusBadge.stringValue = "Invalid regex: \(firstError)"
         } else {
             matchStatusBadge.textColor = .systemRed
             matchStatusBadge.stringValue = "✗ No match"
         }
     }
 
-    @objc private func addMatcher() {
-        rule.urlMatchers.append(URLMatcher(kind: .domain, pattern: ""))
-        rebuildMatchersUI()
-        updateLiveSampleTest()
-    }
-
-    @objc private func matcherKindChanged(_ sender: NSPopUpButton) {
-        let idx = sender.tag
-        let sel = sender.indexOfSelectedItem
-        guard idx < rule.urlMatchers.count, sel >= 0, sel < URLMatcherKind.allCases.count else { return }
-        rule.urlMatchers[idx].kind = URLMatcherKind.allCases[sel]
-        updateLiveSampleTest()
-    }
-
-    @objc private func removeMatcher(_ sender: NSButton) {
-        let idx = sender.tag
-        guard idx < rule.urlMatchers.count else { return }
-        rule.urlMatchers.remove(at: idx)
-        rebuildMatchersUI()
-        updateLiveSampleTest()
-    }
-
-    @objc private func addSourceApp() {
+    private func addSourceApp() {
+        guard let win = window else { return }
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
         panel.allowedContentTypes = [.applicationBundle]
         panel.directoryURL = URL(fileURLWithPath: "/Applications")
-        panel.begin { [weak self] resp in
+        panel.beginSheetModal(for: win) { [weak self] resp in
             guard resp == .OK, let url = panel.url,
                   let bid = Bundle(url: url)?.bundleIdentifier, let self else { return }
-            if !self.rule.sourceApps.contains(bid) {
-                self.rule.sourceApps.append(bid)
+            if !self.editableSourceApps.contains(where: { $0.bundleID == bid }) {
+                self.editableSourceApps.append(EditableSourceApp(bundleID: bid))
                 self.rebuildSourceAppsUI()
             }
         }
     }
 
-    @objc private func removeSourceApp(_ sender: NSButton) {
-        let idx = sender.tag
-        guard idx < rule.sourceApps.count else { return }
-        rule.sourceApps.remove(at: idx)
-        rebuildSourceAppsUI()
-    }
-
-    @objc private func editRuleScript() {
+    private func editRuleScript() {
         guard let win = window else { return }
         let sheet = ScriptEditorSheetController(
             title: "Rule URL Transform Script",
@@ -416,15 +416,20 @@ final class RuleEditorSheetController: NSWindowController, NSTextFieldDelegate {
         }
     }
 
-    @objc private func cancelClicked() {
-        if let parent = window?.sheetParent, let win = window {
-            parent.endSheet(win, returnCode: .cancel)
-        } else {
-            close()
+    private func saveClicked() {
+        for item in editableMatchers where item.matcher.kind == .regex && !item.matcher.pattern.isEmpty {
+            if let err = ruleEngine.validateRegex(item.matcher.pattern) {
+                SettingsUI.presentErrorSheet(
+                    on: window,
+                    title: "Invalid regular expression",
+                    message: "Fix “\(item.matcher.pattern)” before saving:\n\(err)"
+                )
+                return
+            }
         }
-    }
 
-    @objc private func saveClicked() {
+        rule.urlMatchers = editableMatchers.map(\.matcher)
+        rule.sourceApps = editableSourceApps.map(\.bundleID)
         rule.name = nameField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         if rule.name.isEmpty {
             rule.name = rule.urlMatchers.first?.pattern.isEmpty == false
@@ -445,10 +450,24 @@ final class RuleEditorSheetController: NSWindowController, NSTextFieldDelegate {
         rule.transformEnabled = (transformCheck.state == .on)
 
         onSave(rule)
+        dismissSheet(save: true)
+    }
+
+    private func dismissSheet(save: Bool) {
         if let parent = window?.sheetParent, let win = window {
-            parent.endSheet(win, returnCode: .OK)
+            parent.endSheet(win, returnCode: save ? .OK : .cancel)
         } else {
             close()
+        }
+    }
+
+    private static func placeholder(for kind: URLMatcherKind) -> String {
+        switch kind {
+        case .domain: return "example.com"
+        case .hostname: return "app.example.com"
+        case .urlPrefix: return "https://github.com/org/"
+        case .urlContains: return "/pull/"
+        case .regex: return "^github\\.com/org/.*"
         }
     }
 }

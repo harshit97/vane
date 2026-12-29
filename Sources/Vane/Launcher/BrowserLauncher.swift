@@ -94,7 +94,7 @@ public final class BrowserLauncher {
             cfg.activates = !openInBackground
             cfg.arguments = cliArgs
             // Ensure running instances receive CLI flags instead of LaunchServices silently dropping them.
-            if spec?.family == .chromium || spec?.family == .opera || (forceNewWindow && spec?.family == .gecko) {
+            if spec?.family == .chromium || spec?.family == .opera || spec?.family == .gecko {
                 cfg.createsNewApplicationInstance = true
             }
             NSWorkspace.shared.openApplication(at: appURL, configuration: cfg) { _, error in
@@ -139,7 +139,7 @@ public final class BrowserLauncher {
         }
     }
 
-    public func copyURLToClipboard(_ url: URL, extras: ExtrasConfig) {
+    public static func formattedCopyString(for url: URL, extras: ExtrasConfig) -> String {
         var finalURL = url
         if extras.removeTrackingOnCopy {
             finalURL = URLCleaner.stripTrackingParameters(finalURL)
@@ -151,6 +151,11 @@ public final class BrowserLauncher {
         if extras.stripMailtoOnCopy {
             stringToCopy = URLCleaner.stripMailtoPrefix(stringToCopy)
         }
+        return stringToCopy
+    }
+
+    public func copyURLToClipboard(_ url: URL, extras: ExtrasConfig) {
+        let stringToCopy = Self.formattedCopyString(for: url, extras: extras)
         let pb = NSPasteboard.general
         pb.clearContents()
         pb.setString(stringToCopy, forType: .string)

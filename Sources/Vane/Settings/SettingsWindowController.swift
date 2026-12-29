@@ -202,37 +202,44 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
         let stack = makePaneStack()
 
         let isDefault = browserService.isDefaultBrowser()
-        let defaultBtn = NSButton(
-            title: isDefault ? "Vane is Default ✓" : "Set as Default…",
-            target: self,
-            action: #selector(setDefaultBrowserClicked(_:))
-        )
-        defaultBtn.bezelStyle = .rounded
+        let defaultBtn = SettingsUI.button(title: isDefault ? "Vane is Default ✓" : "Set as Default…") { [weak self] in
+            self?.browserService.requestSetAsDefaultBrowser { error in
+                if let error {
+                    SettingsUI.presentErrorSheet(
+                        on: self?.window,
+                        title: "Could not set Vane as default browser",
+                        message: error.localizedDescription
+                    )
+                }
+                self?.selectTab(.general, animate: false)
+            }
+        }
         defaultBtn.isEnabled = !isDefault
 
-        let launchCheck = NSButton(checkboxWithTitle: "", target: self, action: #selector(toggleLaunchAtLogin(_:)))
-        launchCheck.state = cfg.launchAtLogin ? .on : .off
-
-        let iconPopup = NSPopUpButton()
-        for style in MenuBarIconStyle.allCases {
-            iconPopup.addItem(withTitle: style.displayName)
-            iconPopup.lastItem?.image = MenuBarController.makeMenuBarIcon(style: style)
+        let launchCheck = SettingsUI.checkbox(isOn: cfg.launchAtLogin) { [weak self] on in
+            self?.configStore.update { $0.launchAtLogin = on }
         }
-        if let idx = MenuBarIconStyle.allCases.firstIndex(of: cfg.menuBarIconStyle) {
-            iconPopup.selectItem(at: idx)
+
+        let iconStyles = MenuBarIconStyle.allCases
+        let iconPopup = SettingsUI.popup(
+            titles: iconStyles.map(\.displayName),
+            images: iconStyles.map { MenuBarController.makeMenuBarIcon(style: $0) },
+            selectedIndex: iconStyles.firstIndex(of: cfg.menuBarIconStyle) ?? 0
+        ) { [weak self] idx in
+            guard idx >= 0 && idx < iconStyles.count else { return }
+            self?.configStore.update { $0.menuBarIconStyle = iconStyles[idx] }
         }
-        iconPopup.target = self
-        iconPopup.action = #selector(menuBarStyleChanged(_:))
 
-        let showIconCheck = NSButton(checkboxWithTitle: "", target: self, action: #selector(toggleShowMenuBarIcon(_:)))
-        showIconCheck.state = cfg.showMenuBarIcon ? .on : .off
+        let showIconCheck = SettingsUI.checkbox(isOn: cfg.showMenuBarIcon) { [weak self] on in
+            self?.configStore.update { $0.showMenuBarIcon = on }
+        }
 
-        let exportBtn = NSButton(title: "Export…", target: self, action: #selector(exportConfigClicked))
-        exportBtn.bezelStyle = .rounded
-        exportBtn.controlSize = .small
-        let importBtn = NSButton(title: "Import…", target: self, action: #selector(importConfigClicked))
-        importBtn.bezelStyle = .rounded
-        importBtn.controlSize = .small
+        let importBtn = SettingsUI.button(title: "Import…", controlSize: .small) { [weak self] in
+            self?.importConfig()
+        }
+        let exportBtn = SettingsUI.button(title: "Export…", controlSize: .small) { [weak self] in
+            self?.exportConfig()
+        }
         let ioStack = NSStackView(views: [importBtn, exportBtn])
         ioStack.spacing = 6
 
@@ -261,7 +268,7 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
 
         addFullWidth(card1, to: stack)
         addFullWidth(card2, to: stack)
-        return wrapScrollable(stack)
+        return SettingsUI.makeScrollable(stack)
     }
 
     // MARK: - 2. Browsers Pane
@@ -278,8 +285,10 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
             selected: cfg.primaryDestination,
             includePrompt: true
         )
-        primaryPopup.target = self
-        primaryPopup.action = #selector(primaryBrowserChanged(_:))
+        SettingsUI.bind(primaryPopup) { [weak self, weak primaryPopup] in
+            guard let box = primaryPopup?.selectedItem?.representedObject as? DestinationBox else { return }
+            self?.configStore.update { $0.primaryDestination = box.destination }
+        }
 
         let altPopup = NSPopUpButton()
         altPopup.widthAnchor.constraint(equalToConstant: 200).isActive = true
@@ -289,17 +298,24 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
             selected: cfg.alternativeDestination,
             includePrompt: true
         )
-        altPopup.target = self
-        altPopup.action = #selector(alternativeBrowserChanged(_:))
+        SettingsUI.bind(altPopup) { [weak self, weak altPopup] in
+            guard let box = altPopup?.selectedItem?.representedObject as? DestinationBox else { return }
+            self?.configStore.update { $0.alternativeDestination = box.destination }
+        }
 
-        let chooseBtn = NSButton(title: "Choose…", target: self, action: #selector(openShownBrowsersSheet))
-        chooseBtn.bezelStyle = .rounded
+        let chooseBtn = SettingsUI.button(title: "Choose…") { [weak self] in
+            self?.openShownBrowsersSheet()
+        }
 
         let profileCount = browserService.discoveredBrowsers.reduce(0) { $0 + $1.profiles.count }
         let profileWord = profileCount == 1 ? "profile" : "profiles"
         let browserWord = browserService.discoveredBrowsers.count == 1 ? "browser" : "browsers"
-        let rescanBtn = NSButton(title: "Rescan Browsers", target: self, action: #selector(rescanBrowsersClicked))
-        rescanBtn.bezelStyle = .rounded
+        let rescanBtn = SettingsUI.button(title: "Rescan Browsers") { [weak self] in
+            guard let self else { return }
+            self.browserService.clearIconCache()
+            self.browserService.refresh(customAppPaths: self.configStore.config.customAppPaths)
+            self.selectTab(.browsers, animate: false)
+        }
 
         let card = SettingsUI.makeCard(rows: [
             SettingsUI.makeRow(title: "Browser", trailing: primaryPopup),
@@ -322,10 +338,10 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
         ])
 
         addFullWidth(card, to: stack)
-        return wrapScrollable(stack)
+        return SettingsUI.makeScrollable(stack)
     }
 
-    // MARK: - 3. Apps Pane (29 Built-in Services)
+    // MARK: - 3. Apps Pane (Built-in Services)
 
     private func buildAppsPane() -> NSView {
         let cfg = configStore.config
@@ -337,10 +353,11 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
         addFullWidth(note, to: stack)
 
         var rows: [NSView] = []
-        for (idx, def) in BuiltInAppsRegistry.all.enumerated() {
+        for def in BuiltInAppsRegistry.all {
+            let appID = def.id
             let installedDesktopID = def.candidateBundleIDs.first { browserService.installedBundleIDs.contains($0) }
             let extra: (name: String, bundleID: String)? = installedDesktopID.map { (def.name, $0) }
-            let currentDest = cfg.builtInAppOverrides[def.id]
+            let currentDest = cfg.builtInAppOverrides[appID]
             let defaultLabel = "Default (\(browserService.displayName(for: cfg.primaryDestination)))"
 
             let popup = LazyDestinationPopUpButton(
@@ -353,16 +370,20 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
             )
             popup.controlSize = .small
             popup.widthAnchor.constraint(equalToConstant: 210).isActive = true
-            popup.tag = idx
-            popup.target = self
-            popup.action = #selector(builtInAppChanged(_:))
+            SettingsUI.bind(popup) { [weak self, weak popup] in
+                if let box = popup?.selectedItem?.representedObject as? DestinationBox {
+                    self?.configStore.update { $0.builtInAppOverrides[appID] = box.destination }
+                } else {
+                    self?.configStore.update { $0.builtInAppOverrides.removeValue(forKey: appID) }
+                }
+            }
 
             rows.append(SettingsUI.makeRow(title: def.name, trailing: popup))
         }
 
         let card = SettingsUI.makeCard(rows: rows)
         addFullWidth(card, to: stack)
-        return wrapScrollable(stack)
+        return SettingsUI.makeScrollable(stack)
     }
 
     // MARK: - 4. Prompt Pane
@@ -371,25 +392,27 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
         let p = configStore.config.prompt
         let stack = makePaneStack()
 
-        let sizeSeg = NSSegmentedControl(
-            labels: PromptIconSize.allCases.map(\.displayName),
-            trackingMode: .selectOne,
-            target: self,
-            action: #selector(promptIconSizeChanged(_:))
-        )
-        sizeSeg.selectedSegment = PromptIconSize.allCases.firstIndex(of: p.iconSize) ?? 1
+        let sizes = PromptIconSize.allCases
+        let sizeSeg = SettingsUI.segmented(
+            labels: sizes.map(\.displayName),
+            selectedIndex: sizes.firstIndex(of: p.iconSize) ?? 1
+        ) { [weak self] idx in
+            guard idx >= 0 && idx < sizes.count else { return }
+            self?.configStore.update { $0.prompt.iconSize = sizes[idx] }
+        }
 
-        let namesCheck = NSButton(checkboxWithTitle: "", target: self, action: #selector(togglePromptNames(_:)))
-        namesCheck.state = p.showBrowserNames ? .on : .off
-
-        let urlCheck = NSButton(checkboxWithTitle: "", target: self, action: #selector(togglePromptURL(_:)))
-        urlCheck.state = p.showURL ? .on : .off
-
-        let badgeCheck = NSButton(checkboxWithTitle: "", target: self, action: #selector(togglePromptBadge(_:)))
-        badgeCheck.state = p.showProfileBadge ? .on : .off
-
-        let lockCheck = NSButton(checkboxWithTitle: "", target: self, action: #selector(toggleSkipLocked(_:)))
-        lockCheck.state = p.skipWhenScreenLocked ? .on : .off
+        let namesCheck = SettingsUI.checkbox(isOn: p.showBrowserNames) { [weak self] on in
+            self?.configStore.update { $0.prompt.showBrowserNames = on }
+        }
+        let urlCheck = SettingsUI.checkbox(isOn: p.showURL) { [weak self] on in
+            self?.configStore.update { $0.prompt.showURL = on }
+        }
+        let badgeCheck = SettingsUI.checkbox(isOn: p.showProfileBadge) { [weak self] on in
+            self?.configStore.update { $0.prompt.showProfileBadge = on }
+        }
+        let lockCheck = SettingsUI.checkbox(isOn: p.skipWhenScreenLocked) { [weak self] on in
+            self?.configStore.update { $0.prompt.skipWhenScreenLocked = on }
+        }
 
         let card = SettingsUI.makeCard(rows: [
             SettingsUI.makeRow(title: "Icon size", trailing: sizeSeg),
@@ -407,12 +430,13 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
             )
         ])
 
-        let previewBtn = NSButton(title: "Preview Prompt", target: self, action: #selector(previewPromptClicked))
-        previewBtn.bezelStyle = .rounded
+        let previewBtn = SettingsUI.button(title: "Preview Prompt") { [weak self] in
+            self?.onPreviewPrompt()
+        }
 
         addFullWidth(card, to: stack)
         stack.addArrangedSubview(previewBtn)
-        return wrapScrollable(stack)
+        return SettingsUI.makeScrollable(stack)
     }
 
     // MARK: - 5. Rules Pane
@@ -428,8 +452,9 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
         hint.font = NSFont.systemFont(ofSize: 11.5)
         hint.textColor = .secondaryLabelColor
 
-        let addBtn = NSButton(title: "+ Add Rule", target: self, action: #selector(addRuleClicked))
-        addBtn.bezelStyle = .rounded
+        let addBtn = SettingsUI.button(title: "+ Add Rule") { [weak self] in
+            self?.openNewRuleSheet()
+        }
         topBar.addArrangedSubview(hint)
         topBar.addArrangedSubview(NSView())
         topBar.addArrangedSubview(addBtn)
@@ -441,14 +466,7 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
         listStack.translatesAutoresizingMaskIntoConstraints = false
         self.rulesTableStack = listStack
 
-        let doc = FlippedView()
-        doc.translatesAutoresizingMaskIntoConstraints = false
-        doc.addSubview(listStack)
-
-        let scroll = NSScrollView()
-        scroll.documentView = doc
-        scroll.hasVerticalScroller = true
-        scroll.drawsBackground = false
+        let scroll = SettingsUI.makeScrollable(listStack, insets: NSEdgeInsets(top: 2, left: 2, bottom: 8, right: 2))
         scroll.translatesAutoresizingMaskIntoConstraints = false
 
         root.addSubview(topBar)
@@ -462,13 +480,7 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
             scroll.topAnchor.constraint(equalTo: topBar.bottomAnchor, constant: 10),
             scroll.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 16),
             scroll.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -16),
-            scroll.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -14),
-
-            doc.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor),
-            listStack.topAnchor.constraint(equalTo: doc.topAnchor, constant: 2),
-            listStack.bottomAnchor.constraint(equalTo: doc.bottomAnchor, constant: -8),
-            listStack.leadingAnchor.constraint(equalTo: doc.leadingAnchor, constant: 2),
-            listStack.trailingAnchor.constraint(equalTo: doc.trailingAnchor, constant: -2)
+            scroll.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -14)
         ])
 
         rebuildRulesList()
@@ -496,35 +508,40 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
 
         var rows: [NSView] = []
         for (idx, rule) in rules.enumerated() {
-            let check = NSButton(checkboxWithTitle: "", target: self, action: #selector(toggleRuleEnabled(_:)))
-            check.state = rule.enabled ? .on : .off
-            check.tag = idx
+            let ruleID = rule.id
+
+            let check = SettingsUI.checkbox(isOn: rule.enabled) { [weak self] on in
+                self?.configStore.update { cfg in
+                    if let i = cfg.rules.firstIndex(where: { $0.id == ruleID }) {
+                        cfg.rules[i].enabled = on
+                    }
+                }
+            }
 
             let destName = browserService.displayName(for: rule.destination)
             let summaryParts = rule.urlMatchers.map { "\($0.kind.rawValue):\($0.pattern)" } + rule.sourceApps.map { "from:\($0)" }
             let subtitle = "\(destName)  •  " + (summaryParts.isEmpty ? "All links" : summaryParts.joined(separator: ", "))
 
-            let upBtn = NSButton(title: "↑", target: self, action: #selector(moveRuleUp(_:)))
-            upBtn.bezelStyle = .rounded
-            upBtn.controlSize = .small
-            upBtn.tag = idx
+            let upBtn = SettingsUI.button(title: "↑", controlSize: .small) { [weak self] in
+                self?.moveRule(id: ruleID, offset: -1)
+            }
             upBtn.isEnabled = idx > 0
 
-            let downBtn = NSButton(title: "↓", target: self, action: #selector(moveRuleDown(_:)))
-            downBtn.bezelStyle = .rounded
-            downBtn.controlSize = .small
-            downBtn.tag = idx
+            let downBtn = SettingsUI.button(title: "↓", controlSize: .small) { [weak self] in
+                self?.moveRule(id: ruleID, offset: 1)
+            }
             downBtn.isEnabled = idx < rules.count - 1
 
-            let editBtn = NSButton(title: "Edit", target: self, action: #selector(editRuleClicked(_:)))
-            editBtn.bezelStyle = .rounded
-            editBtn.controlSize = .small
-            editBtn.tag = idx
+            let editBtn = SettingsUI.button(title: "Edit", controlSize: .small) { [weak self] in
+                self?.openEditRuleSheet(id: ruleID)
+            }
 
-            let delBtn = NSButton(title: "✕", target: self, action: #selector(deleteRuleClicked(_:)))
-            delBtn.bezelStyle = .rounded
-            delBtn.controlSize = .small
-            delBtn.tag = idx
+            let delBtn = SettingsUI.button(title: "✕", controlSize: .small) { [weak self] in
+                self?.configStore.update { cfg in
+                    cfg.rules.removeAll { $0.id == ruleID }
+                }
+                self?.rebuildRulesList()
+            }
 
             let trailing = NSStackView(views: [check, upBtn, downBtn, editBtn, delBtn])
             trailing.spacing = 4
@@ -532,6 +549,7 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
             rows.append(SettingsUI.makeRow(
                 title: rule.name.isEmpty ? "Unnamed Rule" : rule.name,
                 subtitle: subtitle,
+                maxSubtitleLines: 0,
                 trailing: trailing
             ))
         }
@@ -547,20 +565,21 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
         let ex = configStore.config.extras
         let stack = makePaneStack()
 
-        let stripOpen = NSButton(checkboxWithTitle: "", target: self, action: #selector(toggleStripOpen(_:)))
-        stripOpen.state = ex.removeTrackingOnOpen ? .on : .off
-
-        let stripCopy = NSButton(checkboxWithTitle: "", target: self, action: #selector(toggleStripCopy(_:)))
-        stripCopy.state = ex.removeTrackingOnCopy ? .on : .off
-
-        let mailto = NSButton(checkboxWithTitle: "", target: self, action: #selector(toggleStripMailto(_:)))
-        mailto.state = ex.stripMailtoOnCopy ? .on : .off
-
-        let https = NSButton(checkboxWithTitle: "", target: self, action: #selector(toggleForceHTTPS(_:)))
-        https.state = ex.forceHTTPS ? .on : .off
-
-        let songlink = NSButton(checkboxWithTitle: "", target: self, action: #selector(toggleSonglink(_:)))
-        songlink.state = ex.convertMusicToSonglink ? .on : .off
+        let stripOpen = SettingsUI.checkbox(isOn: ex.removeTrackingOnOpen) { [weak self] on in
+            self?.configStore.update { $0.extras.removeTrackingOnOpen = on }
+        }
+        let stripCopy = SettingsUI.checkbox(isOn: ex.removeTrackingOnCopy) { [weak self] on in
+            self?.configStore.update { $0.extras.removeTrackingOnCopy = on }
+        }
+        let mailto = SettingsUI.checkbox(isOn: ex.stripMailtoOnCopy) { [weak self] on in
+            self?.configStore.update { $0.extras.stripMailtoOnCopy = on }
+        }
+        let https = SettingsUI.checkbox(isOn: ex.forceHTTPS) { [weak self] on in
+            self?.configStore.update { $0.extras.forceHTTPS = on }
+        }
+        let songlink = SettingsUI.checkbox(isOn: ex.convertMusicToSonglink) { [weak self] on in
+            self?.configStore.update { $0.extras.convertMusicToSonglink = on }
+        }
 
         let card = SettingsUI.makeCard(rows: [
             SettingsUI.makeRow(
@@ -589,7 +608,7 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
         ])
 
         addFullWidth(card, to: stack)
-        return wrapScrollable(stack)
+        return SettingsUI.makeScrollable(stack)
     }
 
     // MARK: - 7. Advanced Pane
@@ -598,19 +617,21 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
         let adv = configStore.config.advanced
         let stack = makePaneStack()
 
-        let expandCheck = NSButton(checkboxWithTitle: "", target: self, action: #selector(toggleExpandURLs(_:)))
-        expandCheck.state = adv.expandRedirectsAndShortURLs ? .on : .off
-        let shortenersBtn = NSButton(title: "Custom Domains…", target: self, action: #selector(editShortenersClicked))
-        shortenersBtn.bezelStyle = .rounded
-        shortenersBtn.controlSize = .small
+        let expandCheck = SettingsUI.checkbox(isOn: adv.expandRedirectsAndShortURLs) { [weak self] on in
+            self?.configStore.update { $0.advanced.expandRedirectsAndShortURLs = on }
+        }
+        let shortenersBtn = SettingsUI.button(title: "Custom Domains…", controlSize: .small) { [weak self] in
+            self?.editShorteners()
+        }
         let expandTrailing = NSStackView(views: [expandCheck, shortenersBtn])
         expandTrailing.spacing = 8
 
-        let globalJSCheck = NSButton(checkboxWithTitle: "", target: self, action: #selector(toggleGlobalTransform(_:)))
-        globalJSCheck.state = adv.globalTransformEnabled ? .on : .off
-        let globalJSBtn = NSButton(title: "Edit Script…", target: self, action: #selector(editGlobalScriptClicked))
-        globalJSBtn.bezelStyle = .rounded
-        globalJSBtn.controlSize = .small
+        let globalJSCheck = SettingsUI.checkbox(isOn: adv.globalTransformEnabled) { [weak self] on in
+            self?.configStore.update { $0.advanced.globalTransformEnabled = on }
+        }
+        let globalJSBtn = SettingsUI.button(title: "Edit Script…", controlSize: .small) { [weak self] in
+            self?.editGlobalScript()
+        }
         let globalJSTrailing = NSStackView(views: [globalJSCheck, globalJSBtn])
         globalJSTrailing.spacing = 8
 
@@ -627,11 +648,41 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
             self?.configStore.update { $0.advanced.hotkeys.openClipboardAlternative = spec }
         }
 
-        let histCheck = NSButton(checkboxWithTitle: "", target: self, action: #selector(toggleStoreHistory(_:)))
+        let histCheck = NSButton(checkboxWithTitle: "", target: nil, action: nil)
         histCheck.state = adv.storeHistory ? .on : .off
+        SettingsUI.bind(histCheck) { [weak self, weak histCheck] in
+            guard let self, let histCheck else { return }
+            let turningOn = (histCheck.state == .on)
+            if turningOn {
+                self.configStore.update { $0.advanced.storeHistory = true }
+                return
+            }
+            let existingCount = self.historyStore.historyEntries().count
+            guard existingCount > 0, let win = self.window else {
+                self.configStore.update { $0.advanced.storeHistory = false }
+                self.historyStore.clearHistory()
+                return
+            }
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "Clear saved link history?"
+            alert.informativeText = "Disabling history will permanently remove \(existingCount) saved \(existingCount == 1 ? "entry" : "entries")."
+            alert.addButton(withTitle: "Disable & Clear")
+            alert.addButton(withTitle: "Cancel")
+            alert.beginSheetModal(for: win) { [weak self, weak histCheck] response in
+                guard let self else { return }
+                if response == .alertFirstButtonReturn {
+                    self.configStore.update { $0.advanced.storeHistory = false }
+                    self.historyStore.clearHistory()
+                } else {
+                    histCheck?.state = .on
+                }
+            }
+        }
 
-        let extPromptCheck = NSButton(checkboxWithTitle: "", target: self, action: #selector(toggleForcePromptExt(_:)))
-        extPromptCheck.state = adv.forcePromptFromExtension ? .on : .off
+        let extPromptCheck = SettingsUI.checkbox(isOn: adv.forcePromptFromExtension) { [weak self] on in
+            self?.configStore.update { $0.advanced.forcePromptFromExtension = on }
+        }
 
         let card1 = SettingsUI.makeCard(rows: [
             SettingsUI.makeRow(
@@ -668,7 +719,7 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
         stack.addArrangedSubview(SettingsUI.makeSectionHeader("History & Extensions"))
         addFullWidth(card3, to: stack)
 
-        return wrapScrollable(stack)
+        return SettingsUI.makeScrollable(stack)
     }
 
     // MARK: - Layout Helpers
@@ -687,138 +738,57 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
         view.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
     }
 
-    private func wrapScrollable(_ stack: NSStackView) -> NSView {
-        let doc = FlippedView()
-        doc.translatesAutoresizingMaskIntoConstraints = false
-        doc.addSubview(stack)
+    // MARK: - Sheet Actions
 
-        let scroll = NSScrollView()
-        scroll.documentView = doc
-        scroll.hasVerticalScroller = true
-        scroll.drawsBackground = false
-
-        NSLayoutConstraint.activate([
-            doc.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor),
-            stack.topAnchor.constraint(equalTo: doc.topAnchor, constant: 16),
-            stack.bottomAnchor.constraint(equalTo: doc.bottomAnchor, constant: -16),
-            stack.leadingAnchor.constraint(equalTo: doc.leadingAnchor, constant: 18),
-            stack.trailingAnchor.constraint(equalTo: doc.trailingAnchor, constant: -18)
-        ])
-        return scroll
-    }
-
-    // MARK: - Actions
-
-    @objc private func setDefaultBrowserClicked(_ sender: NSButton) {
-        browserService.requestSetAsDefaultBrowser { [weak self] _ in
-            self?.selectTab(.general, animate: false)
-        }
-    }
-
-    @objc private func toggleLaunchAtLogin(_ sender: NSButton) {
-        configStore.update { $0.launchAtLogin = (sender.state == .on) }
-    }
-
-    @objc private func menuBarStyleChanged(_ sender: NSPopUpButton) {
-        let idx = sender.indexOfSelectedItem
-        guard idx >= 0 && idx < MenuBarIconStyle.allCases.count else { return }
-        configStore.update { $0.menuBarIconStyle = MenuBarIconStyle.allCases[idx] }
-    }
-
-    @objc private func toggleShowMenuBarIcon(_ sender: NSButton) {
-        configStore.update { $0.showMenuBarIcon = (sender.state == .on) }
-    }
-
-    @objc private func exportConfigClicked() {
+    private func exportConfig() {
+        guard let win = window else { return }
         let panel = NSSavePanel()
         panel.nameFieldStringValue = "vane-config.json"
         panel.allowedContentTypes = [.json]
-        panel.begin { [weak self] resp in
+        panel.beginSheetModal(for: win) { [weak self] resp in
             guard resp == .OK, let url = panel.url, let self else { return }
-            if let data = try? self.configStore.exportJSON() {
-                try? data.write(to: url, options: .atomic)
+            do {
+                let data = try self.configStore.exportJSON()
+                try data.write(to: url, options: .atomic)
+            } catch {
+                SettingsUI.presentErrorSheet(
+                    on: self.window,
+                    title: "Could not export configuration",
+                    message: error.localizedDescription
+                )
             }
         }
     }
 
-    @objc private func importConfigClicked() {
+    private func importConfig() {
+        guard let win = window else { return }
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [.json]
-        panel.begin { [weak self] resp in
-            guard resp == .OK, let url = panel.url, let self,
-                  let data = try? Data(contentsOf: url) else { return }
-            try? self.configStore.importJSON(data)
-            self.selectTab(self.currentTab, animate: false)
+        panel.beginSheetModal(for: win) { [weak self] resp in
+            guard resp == .OK, let url = panel.url, let self else { return }
+            do {
+                let data = try Data(contentsOf: url)
+                try self.configStore.importJSON(data)
+                self.selectTab(self.currentTab, animate: false)
+            } catch {
+                SettingsUI.presentErrorSheet(
+                    on: self.window,
+                    title: "Could not import configuration",
+                    message: error.localizedDescription
+                )
+            }
         }
     }
 
-    @objc private func primaryBrowserChanged(_ sender: NSPopUpButton) {
-        if let box = sender.selectedItem?.representedObject as? DestinationBox {
-            configStore.update { $0.primaryDestination = box.destination }
-        }
-    }
-
-    @objc private func alternativeBrowserChanged(_ sender: NSPopUpButton) {
-        if let box = sender.selectedItem?.representedObject as? DestinationBox {
-            configStore.update { $0.alternativeDestination = box.destination }
-        }
-    }
-
-    @objc private func openShownBrowsersSheet() {
+    private func openShownBrowsersSheet() {
         guard let win = window else { return }
         let sheet = ShownBrowsersSheetController(configStore: configStore, browserService: browserService) { [weak self] in
             self?.selectTab(.browsers, animate: false)
         }
-        activeSheet = sheet
-        win.beginSheet(sheet.window!) { [weak self] _ in
-            self?.activeSheet = nil
-        }
+        presentSheet(sheet, on: win)
     }
 
-    @objc private func rescanBrowsersClicked() {
-        browserService.clearIconCache()
-        browserService.refresh(customAppPaths: configStore.config.customAppPaths)
-        selectTab(.browsers, animate: false)
-    }
-
-    @objc private func builtInAppChanged(_ sender: NSPopUpButton) {
-        let idx = sender.tag
-        guard idx >= 0 && idx < BuiltInAppsRegistry.all.count else { return }
-        let appID = BuiltInAppsRegistry.all[idx].id
-        if let box = sender.selectedItem?.representedObject as? DestinationBox {
-            configStore.update { $0.builtInAppOverrides[appID] = box.destination }
-        } else {
-            configStore.update { $0.builtInAppOverrides.removeValue(forKey: appID) }
-        }
-    }
-
-    @objc private func promptIconSizeChanged(_ sender: NSSegmentedControl) {
-        let idx = sender.selectedSegment
-        guard idx >= 0 && idx < PromptIconSize.allCases.count else { return }
-        configStore.update { $0.prompt.iconSize = PromptIconSize.allCases[idx] }
-    }
-
-    @objc private func togglePromptNames(_ sender: NSButton) {
-        configStore.update { $0.prompt.showBrowserNames = (sender.state == .on) }
-    }
-
-    @objc private func togglePromptURL(_ sender: NSButton) {
-        configStore.update { $0.prompt.showURL = (sender.state == .on) }
-    }
-
-    @objc private func togglePromptBadge(_ sender: NSButton) {
-        configStore.update { $0.prompt.showProfileBadge = (sender.state == .on) }
-    }
-
-    @objc private func toggleSkipLocked(_ sender: NSButton) {
-        configStore.update { $0.prompt.skipWhenScreenLocked = (sender.state == .on) }
-    }
-
-    @objc private func previewPromptClicked() {
-        onPreviewPrompt()
-    }
-
-    @objc private func addRuleClicked() {
+    private func openNewRuleSheet() {
         guard let win = window else { return }
         let newRule = RoutingRule(
             destination: configStore.config.primaryDestination,
@@ -832,16 +802,12 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
             self?.configStore.update { $0.rules.append(saved) }
             self?.rebuildRulesList()
         }
-        activeSheet = sheet
-        win.beginSheet(sheet.window!) { [weak self] _ in
-            self?.activeSheet = nil
-        }
+        presentSheet(sheet, on: win)
     }
 
-    @objc private func editRuleClicked(_ sender: NSButton) {
-        let idx = sender.tag
-        guard let win = window, idx >= 0 && idx < configStore.config.rules.count else { return }
-        let existing = configStore.config.rules[idx]
+    private func openEditRuleSheet(id: UUID) {
+        guard let win = window,
+              let existing = configStore.config.rules.first(where: { $0.id == id }) else { return }
         let sheet = RuleEditorSheetController(
             rule: existing,
             browserService: browserService,
@@ -854,76 +820,21 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
             }
             self?.rebuildRulesList()
         }
-        activeSheet = sheet
-        win.beginSheet(sheet.window!) { [weak self] _ in
-            self?.activeSheet = nil
-        }
+        presentSheet(sheet, on: win)
     }
 
-    @objc private func toggleRuleEnabled(_ sender: NSButton) {
-        let idx = sender.tag
+    private func moveRule(id: UUID, offset: Int) {
         configStore.update { cfg in
-            if idx >= 0 && idx < cfg.rules.count {
-                cfg.rules[idx].enabled = (sender.state == .on)
-            }
-        }
-    }
-
-    @objc private func moveRuleUp(_ sender: NSButton) {
-        let idx = sender.tag
-        configStore.update { cfg in
-            if idx > 0 && idx < cfg.rules.count {
-                cfg.rules.swapAt(idx, idx - 1)
-            }
+            guard let i = cfg.rules.firstIndex(where: { $0.id == id }) else { return }
+            let target = i + offset
+            guard target >= 0 && target < cfg.rules.count else { return }
+            cfg.rules.swapAt(i, target)
         }
         rebuildRulesList()
     }
 
-    @objc private func moveRuleDown(_ sender: NSButton) {
-        let idx = sender.tag
-        configStore.update { cfg in
-            if idx >= 0 && idx + 1 < cfg.rules.count {
-                cfg.rules.swapAt(idx, idx + 1)
-            }
-        }
-        rebuildRulesList()
-    }
-
-    @objc private func deleteRuleClicked(_ sender: NSButton) {
-        let idx = sender.tag
-        configStore.update { cfg in
-            if idx >= 0 && idx < cfg.rules.count {
-                cfg.rules.remove(at: idx)
-            }
-        }
-        rebuildRulesList()
-    }
-
-    @objc private func toggleStripOpen(_ sender: NSButton) {
-        configStore.update { $0.extras.removeTrackingOnOpen = (sender.state == .on) }
-    }
-
-    @objc private func toggleStripCopy(_ sender: NSButton) {
-        configStore.update { $0.extras.removeTrackingOnCopy = (sender.state == .on) }
-    }
-
-    @objc private func toggleStripMailto(_ sender: NSButton) {
-        configStore.update { $0.extras.stripMailtoOnCopy = (sender.state == .on) }
-    }
-
-    @objc private func toggleForceHTTPS(_ sender: NSButton) {
-        configStore.update { $0.extras.forceHTTPS = (sender.state == .on) }
-    }
-
-    @objc private func toggleSonglink(_ sender: NSButton) {
-        configStore.update { $0.extras.convertMusicToSonglink = (sender.state == .on) }
-    }
-
-    @objc private func toggleExpandURLs(_ sender: NSButton) {
-        configStore.update { $0.advanced.expandRedirectsAndShortURLs = (sender.state == .on) }
-    }
-
-    @objc private func editShortenersClicked() {
+    private func editShorteners() {
+        guard let win = window else { return }
         let alert = NSAlert()
         alert.messageText = "Custom Shortener Domains"
         alert.informativeText = "Enter comma-separated domains (e.g. go.company.com, lnk.to) to expand in addition to the built-in shortener list."
@@ -932,20 +843,17 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
         alert.accessoryView = input
         alert.addButton(withTitle: "Save")
         alert.addButton(withTitle: "Cancel")
-        if alert.runModal() == .alertFirstButtonReturn {
+        alert.beginSheetModal(for: win) { [weak self] response in
+            guard response == .alertFirstButtonReturn, let self else { return }
             let domains = input.stringValue
                 .split(separator: ",")
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
                 .filter { !$0.isEmpty }
-            configStore.update { $0.advanced.customShortenerDomains = domains }
+            self.configStore.update { $0.advanced.customShortenerDomains = domains }
         }
     }
 
-    @objc private func toggleGlobalTransform(_ sender: NSButton) {
-        configStore.update { $0.advanced.globalTransformEnabled = (sender.state == .on) }
-    }
-
-    @objc private func editGlobalScriptClicked() {
+    private func editGlobalScript() {
         guard let win = window else { return }
         let sheet = ScriptEditorSheetController(
             title: "Global Pre-Rule URL Transform",
@@ -955,21 +863,14 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
         ) { [weak self] newScript in
             self?.configStore.update { $0.advanced.globalTransformScript = newScript }
         }
+        presentSheet(sheet, on: win)
+    }
+
+    private func presentSheet(_ sheet: NSWindowController, on window: NSWindow) {
+        guard let sheetWindow = sheet.window else { return }
         activeSheet = sheet
-        win.beginSheet(sheet.window!) { [weak self] _ in
+        window.beginSheet(sheetWindow) { [weak self] _ in
             self?.activeSheet = nil
         }
-    }
-
-    @objc private func toggleStoreHistory(_ sender: NSButton) {
-        let on = (sender.state == .on)
-        configStore.update { $0.advanced.storeHistory = on }
-        if !on {
-            historyStore.clearHistory()
-        }
-    }
-
-    @objc private func toggleForcePromptExt(_ sender: NSButton) {
-        configStore.update { $0.advanced.forcePromptFromExtension = (sender.state == .on) }
     }
 }

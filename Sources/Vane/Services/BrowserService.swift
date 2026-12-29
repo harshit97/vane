@@ -446,22 +446,29 @@ public final class BrowserService {
     // MARK: - Default Browser Status
 
     public func isDefaultBrowser() -> Bool {
-        guard let url = URL(string: "https://example.com"),
-              let defaultAppURL = NSWorkspace.shared.urlForApplication(toOpen: url),
-              let bid = Bundle(url: defaultAppURL)?.bundleIdentifier else {
-            return false
+        for probe in ["http://example.com", "https://example.com"] {
+            guard let url = URL(string: probe),
+                  let defaultAppURL = NSWorkspace.shared.urlForApplication(toOpen: url),
+                  let bid = Bundle(url: defaultAppURL)?.bundleIdentifier,
+                  bid.lowercased() == selfBundleID.lowercased() else {
+                return false
+            }
         }
-        return bid.lowercased() == selfBundleID.lowercased()
+        return true
     }
 
     public func requestSetAsDefaultBrowser(completion: @escaping (Error?) -> Void) {
         let appURL = Bundle.main.bundleURL
         NSWorkspace.shared.setDefaultApplication(at: appURL, toOpenURLsWithScheme: "http") { error in
-            if let error = error {
+            if let error {
+                NSLog("Vane failed to set default handler for http://: %@", error.localizedDescription)
                 DispatchQueue.main.async { completion(error) }
                 return
             }
             NSWorkspace.shared.setDefaultApplication(at: appURL, toOpenURLsWithScheme: "https") { error2 in
+                if let error2 {
+                    NSLog("Vane failed to set default handler for https://: %@", error2.localizedDescription)
+                }
                 DispatchQueue.main.async { completion(error2) }
             }
         }

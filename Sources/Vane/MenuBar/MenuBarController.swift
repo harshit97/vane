@@ -9,6 +9,8 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
     private let configStore: ConfigStore
     private let browserService: BrowserService
     private var temporaryRevealTask: Task<Void, Never>?
+    private var isMenuOpen: Bool = false
+    private var pendingRemovalAfterMenuClose: Bool = false
 
     public var isRulesPaused: Bool = false
 
@@ -31,9 +33,14 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
     }
 
     public func applyVisibility() {
+        temporaryRevealTask?.cancel()
+        temporaryRevealTask = nil
+        pendingRemovalAfterMenuClose = false
         let cfg = configStore.config
         if cfg.showMenuBarIcon {
             ensureStatusItem(style: cfg.menuBarIconStyle)
+        } else if isMenuOpen {
+            pendingRemovalAfterMenuClose = true
         } else {
             removeStatusItem()
         }
@@ -42,13 +49,17 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
     /// Reveals a hidden menu bar icon for 5 seconds when user re-launches Vane.app.
     public func temporarilyReveal() {
         let cfg = configStore.config
+        pendingRemovalAfterMenuClose = false
         ensureStatusItem(style: cfg.menuBarIconStyle)
         temporaryRevealTask?.cancel()
         if !cfg.showMenuBarIcon {
             temporaryRevealTask = Task { @MainActor [weak self] in
                 try? await Task.sleep(nanoseconds: 5_000_000_000)
                 guard let self, !Task.isCancelled else { return }
-                if !self.configStore.config.showMenuBarIcon {
+                guard !self.configStore.config.showMenuBarIcon else { return }
+                if self.isMenuOpen {
+                    self.pendingRemovalAfterMenuClose = true
+                } else {
                     self.removeStatusItem()
                 }
             }
@@ -141,8 +152,10 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
         for (idx, pair) in targets.enumerated() {
             let name = pair.entry.customName?.isEmpty == false ? pair.entry.customName! : pair.item.displayName
             let icon = browserService.icon(for: pair.item.destination, size: 16, showProfileBadge: cfg.prompt.showProfileBadge)
+            let keyEq = idx < 9 ? "\(idx + 1)" : ""
 
-            let selectItem = NSMenuItem(title: name, action: #selector(selectPrimaryItem(_:)), keyEquivalent: "")
+            let selectItem = NSMenuItem(title: name, action: #selector(selectPrimaryItem(_:)), keyEquivalent: keyEq)
+            selectItem.keyEquivalentModifierMask = []
             selectItem.image = icon
             selectItem.state = cfg.primaryDestination == pair.item.destination ? .on : .off
             selectItem.target = self
@@ -150,7 +163,6 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
             menu.addItem(selectItem)
 
             // Alternate item when Option is held: launch browser directly (Option+1..9)
-            let keyEq = idx < 9 ? "\(idx + 1)" : ""
             let launchItem = NSMenuItem(title: "Launch \(name)", action: #selector(launchBrowserItem(_:)), keyEquivalent: keyEq)
             launchItem.keyEquivalentModifierMask = [.option]
             launchItem.isAlternate = true
@@ -164,6 +176,7 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
 
         // Clipboard actions
         let clipItem = NSMenuItem(title: "Open URL from Clipboard", action: #selector(openClipboardPrimaryClicked), keyEquivalent: "")
+        clipItem.keyEquivalentModifierMask = []
         clipItem.target = self
         menu.addItem(clipItem)
 
@@ -208,12 +221,33 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
         menu.addItem(quitItem)
     }
 
+    public func menuWillOpen(_ menu: NSMenu) {
+        isMenuOpen = true
+    }
+
     public func menuDidClose(_ menu: NSMenu) {
+        isMenuOpen = false
         browserService.clearIconCache()
+        if pendingRemovalAfterMenuClose {
+            pendingRemovalAfterMenuClose = false
+            if !configStore.config.showMenuBarIcon {
+                removeStatusItem()
+            }
+        }
     }
 
     @objc private func setAsDefaultClicked() {
-        browserService.requestSetAsDefaultBrowser { _ in }
+        browserService.requestSetAsDefaultBrowser { error in
+            guard let error else { return }
+            NSLog("Vane could not be set as default browser: %@", error.localizedDescription)
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "Could not set Vane as default browser"
+            alert.informativeText = error.localizedDescription
+            alert.addButton(withTitle: "OK")
+            NSApp.activate(ignoringOtherApps: true)
+            alert.runModal()
+        }
     }
 
     @objc private func selectPrimaryItem(_ sender: NSMenuItem) {

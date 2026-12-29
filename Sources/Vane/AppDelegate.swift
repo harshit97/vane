@@ -20,10 +20,11 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     private var historyController: LogAndHistoryWindowController?
 
     private var isScreenLocked: Bool = false
-    private var isRulesPaused: Bool = false
     private var hasFinishedLaunching: Bool = false
     private var isHotkeyManagerLoaded: Bool = false
     private var pendingAppleEvents: [PendingAppleEvent] = []
+    private var promptQueue: [PendingPromptRequest] = []
+    private var isShowingPrompt: Bool = false
     private lazy var lastAppliedConfig: VaneConfig = configStore.config
     private lazy var linkDetector: NSDataDetector? = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue)
 
@@ -31,6 +32,16 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         case route(url: URL, sourceBundleID: String?, isFn: Bool, isOption: Bool, isAirDrop: Bool)
         case showSettings
         case showPreview
+    }
+
+    private struct PendingPromptRequest {
+        let url: URL
+        let config: VaneConfig
+        let isPreview: Bool
+        let decision: RouteDecision?
+        let originalURL: URL
+        let sourceAppBundleID: String?
+        let openInBackground: Bool
     }
 
     // MARK: - Application Lifecycle
@@ -90,9 +101,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.showPreviewPrompt()
         }
         menuBarController.onTogglePause = { [weak self] in
-            guard let self else { return }
-            self.isRulesPaused.toggle()
-            self.menuBarController.isRulesPaused = self.isRulesPaused
+            self?.menuBarController.isRulesPaused.toggle()
         }
 
         // Wire up global hotkeys
@@ -464,7 +473,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     ) {
         let cfg = configStore.config
         var evalCfg = cfg
-        if isRulesPaused {
+        if menuBarController.isRulesPaused {
             evalCfg.rules = []
             evalCfg.builtInAppOverrides = [:]
         }
@@ -502,51 +511,96 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         let openInBg = forceBackground || decision.openInBackground
 
         if decision.destination == .prompt {
-            pickerController.show(url: decision.finalURL, config: cfg) { [weak self] action in
-                guard let self else { return }
-                switch action {
-                case .open(let dest, let bg, let newWin):
-                    self.launcher.open(
-                        url: decision.finalURL,
-                        in: dest,
-                        openInBackground: bg || openInBg,
-                        forceNewWindow: newWin || decision.forceNewWindow,
-                        sourceAppBundleID: sourceAppBundleID,
-                        extrasConfig: cfg.extras
-                    )
-                    self.recordDecision(decision, originalURL: originalURL, finalDest: dest, sourceApp: sourceAppBundleID)
-
-                case .openAndSaveDomainRule(let dest, let domain):
-                    self.addQuickDomainRule(domain: domain, destination: dest)
-                    self.launcher.open(
-                        url: decision.finalURL,
-                        in: dest,
-                        openInBackground: openInBg,
-                        forceNewWindow: decision.forceNewWindow,
-                        sourceAppBundleID: sourceAppBundleID,
-                        extrasConfig: cfg.extras
-                    )
-                    self.recordDecision(decision, originalURL: originalURL, finalDest: dest, sourceApp: sourceAppBundleID)
-
-                case .copyURL:
-                    self.launcher.copyURLToClipboard(decision.finalURL, extras: cfg.extras)
-                    self.recordDecision(decision, originalURL: originalURL, finalDest: .copyURL, sourceApp: sourceAppBundleID)
-
-                case .dismissed:
-                    self.recordDecision(decision, originalURL: originalURL, finalDest: .prompt, sourceApp: sourceAppBundleID)
-                }
-            }
-        } else {
-            launcher.open(
+            enqueuePrompt(PendingPromptRequest(
                 url: decision.finalURL,
-                in: decision.destination,
+                config: cfg,
+                isPreview: false,
+                decision: decision,
+                originalURL: originalURL,
+                sourceAppBundleID: sourceAppBundleID,
+                openInBackground: openInBg
+            ))
+        } else {
+            openAndRecord(
+                decision: decision,
+                originalURL: originalURL,
+                destination: decision.destination,
                 openInBackground: openInBg,
                 forceNewWindow: decision.forceNewWindow,
                 sourceAppBundleID: sourceAppBundleID,
                 extrasConfig: cfg.extras
             )
-            recordDecision(decision, originalURL: originalURL, finalDest: decision.destination, sourceApp: sourceAppBundleID)
         }
+    }
+
+    private func enqueuePrompt(_ request: PendingPromptRequest) {
+        promptQueue.append(request)
+        presentNextPromptIfNeeded()
+    }
+
+    private func presentNextPromptIfNeeded() {
+        guard !isShowingPrompt, !promptQueue.isEmpty else { return }
+        isShowingPrompt = true
+        let req = promptQueue.removeFirst()
+
+        pickerController.show(url: req.url, config: req.config, isPreview: req.isPreview) { [weak self] action in
+            guard let self else { return }
+            if let decision = req.decision {
+                switch action {
+                case .open(let dest, let bg, let newWin):
+                    self.openAndRecord(
+                        decision: decision,
+                        originalURL: req.originalURL,
+                        destination: dest,
+                        openInBackground: bg || req.openInBackground,
+                        forceNewWindow: newWin || decision.forceNewWindow,
+                        sourceAppBundleID: req.sourceAppBundleID,
+                        extrasConfig: req.config.extras
+                    )
+
+                case .openAndSaveDomainRule(let dest, let domain):
+                    self.addQuickDomainRule(domain: domain, destination: dest)
+                    self.openAndRecord(
+                        decision: decision,
+                        originalURL: req.originalURL,
+                        destination: dest,
+                        openInBackground: req.openInBackground,
+                        forceNewWindow: decision.forceNewWindow,
+                        sourceAppBundleID: req.sourceAppBundleID,
+                        extrasConfig: req.config.extras
+                    )
+
+                case .copyURL:
+                    self.launcher.copyURLToClipboard(decision.finalURL, extras: req.config.extras)
+                    self.recordDecision(decision, originalURL: req.originalURL, finalDest: .copyURL, sourceApp: req.sourceAppBundleID)
+
+                case .dismissed:
+                    self.recordDecision(decision, originalURL: req.originalURL, finalDest: .prompt, sourceApp: req.sourceAppBundleID)
+                }
+            }
+            self.isShowingPrompt = false
+            self.presentNextPromptIfNeeded()
+        }
+    }
+
+    private func openAndRecord(
+        decision: RouteDecision,
+        originalURL: URL,
+        destination: Destination,
+        openInBackground: Bool,
+        forceNewWindow: Bool,
+        sourceAppBundleID: String?,
+        extrasConfig: ExtrasConfig
+    ) {
+        launcher.open(
+            url: decision.finalURL,
+            in: destination,
+            openInBackground: openInBackground,
+            forceNewWindow: forceNewWindow,
+            sourceAppBundleID: sourceAppBundleID,
+            extrasConfig: extrasConfig
+        )
+        recordDecision(decision, originalURL: originalURL, finalDest: destination, sourceApp: sourceAppBundleID)
     }
 
     private func recordDecision(
@@ -607,7 +661,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         userData: String?,
         error: AutoreleasingUnsafeMutablePointer<NSString?>
     ) {
-        handleServicePasteboard(pboard, forcePrompt: NSEvent.modifierFlags.contains(.option))
+        handleServicePasteboard(pboard, forcePrompt: NSEvent.modifierFlags.contains(.option), error: error)
     }
 
     @objc public func openURLsWithPromptFromService(
@@ -615,14 +669,42 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         userData: String?,
         error: AutoreleasingUnsafeMutablePointer<NSString?>
     ) {
-        handleServicePasteboard(pboard, forcePrompt: true)
+        handleServicePasteboard(pboard, forcePrompt: true, error: error)
     }
 
-    private func handleServicePasteboard(_ pboard: NSPasteboard, forcePrompt: Bool) {
-        guard let text = pboard.string(forType: .string) else { return }
-        let urls = extractURLs(from: text)
+    private func handleServicePasteboard(
+        _ pboard: NSPasteboard,
+        forcePrompt: Bool,
+        error: AutoreleasingUnsafeMutablePointer<NSString?>
+    ) {
+        var urls: [URL] = []
+
+        // Prefer public.url objects/strings before falling back to plain text extraction.
+        if let objects = pboard.readObjects(forClasses: [NSURL.self], options: nil) as? [URL] {
+            for url in objects where Self.isAllowedRoutableURL(url, allowMailto: false) {
+                urls.append(url)
+            }
+        }
+        if urls.isEmpty, let urlString = pboard.string(forType: .URL),
+           let url = URL(string: urlString.trimmingCharacters(in: .whitespacesAndNewlines)),
+           Self.isAllowedRoutableURL(url, allowMailto: false) {
+            urls.append(url)
+        }
+        if urls.isEmpty, let text = pboard.string(forType: .string) {
+            urls = extractURLs(from: text)
+        }
+
+        // Deduplicate while preserving FIFO order.
+        var seen = Set<URL>()
+        let uniqueURLs = urls.filter { seen.insert($0).inserted }
+
+        guard !uniqueURLs.isEmpty else {
+            error.pointee = "No valid http or https URLs were found." as NSString
+            return
+        }
+
         let inBg = NSEvent.modifierFlags.contains(.shift)
-        for url in urls {
+        for url in uniqueURLs {
             routeURL(url, sourceAppBundleID: nil, forcePrompt: forcePrompt, forceBackground: inBg)
         }
     }
@@ -678,43 +760,35 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
     public func showPreviewPrompt() {
         let sampleURL = URL(string: "https://example.com/articles/hello-vane")!
-        pickerController.show(url: sampleURL, config: configStore.config, isPreview: true) { _ in }
+        enqueuePrompt(PendingPromptRequest(
+            url: sampleURL,
+            config: configStore.config,
+            isPreview: true,
+            decision: nil,
+            originalURL: sampleURL,
+            sourceAppBundleID: nil,
+            openInBackground: false
+        ))
     }
 
     public func showLogWindow() {
-        if let existing = logController {
-            existing.window?.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
-            return
-        }
-        let ctrl = LogAndHistoryWindowController(
-            mode: .log,
-            historyStore: historyStore,
-            browserService: browserService,
-            configStore: configStore,
-            onReopen: { [weak self] url, dest in
-                self?.routeURL(url, sourceAppBundleID: nil, forcePrompt: dest == .prompt)
-            },
-            onCreateDomainRule: { [weak self] domain, dest in
-                self?.addQuickDomainRule(domain: domain, destination: dest)
-            }
-        )
-        ctrl.onClose = { [weak self] in self?.logController = nil }
-        logController = ctrl
-        ctrl.showWindow(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        showLogOrHistoryWindow(mode: .log)
     }
 
     public func showHistoryWindow() {
-        if let existing = historyController {
+        showLogOrHistoryWindow(mode: .history)
+    }
+
+    private func showLogOrHistoryWindow(mode: LogAndHistoryWindowController.Mode) {
+        let existing: LogAndHistoryWindowController? = (mode == .log) ? logController : historyController
+        if let existing {
             existing.window?.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
             return
         }
         let ctrl = LogAndHistoryWindowController(
-            mode: .history,
+            mode: mode,
             historyStore: historyStore,
-            browserService: browserService,
             configStore: configStore,
             onReopen: { [weak self] url, dest in
                 self?.routeURL(url, sourceAppBundleID: nil, forcePrompt: dest == .prompt)
@@ -723,8 +797,18 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                 self?.addQuickDomainRule(domain: domain, destination: dest)
             }
         )
-        ctrl.onClose = { [weak self] in self?.historyController = nil }
-        historyController = ctrl
+        ctrl.onClose = { [weak self] in
+            if mode == .log {
+                self?.logController = nil
+            } else {
+                self?.historyController = nil
+            }
+        }
+        if mode == .log {
+            logController = ctrl
+        } else {
+            historyController = ctrl
+        }
         ctrl.showWindow(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
