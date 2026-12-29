@@ -1,45 +1,71 @@
-# Vane
+<p align="center">
+  <img src="docs/icon.png" width="112" alt="Vane app icon" />
+</p>
 
-A small macOS browser picker and link router written in Swift and AppKit, inspired by [Velja](https://sindresorhus.com/velja).
+<h1 align="center">Vane</h1>
 
-Set Vane as your default browser and it intercepts clicked links, strips tracking parameters, unwraps common redirect URLs, and either routes the link automatically or opens a picker at your cursor.
+<p align="center">
+  A fast macOS browser picker and link router written in Swift and AppKit.
+</p>
 
-## What it does
+<p align="center">
+  macOS 14+ &middot; Apple Silicon &middot; ~12 MB idle &middot; MIT
+</p>
 
-- Floating picker at the cursor with keyboard shortcuts (`1`-`9` or custom keys), private window (`Shift`), background open (`Ctrl`), copy, QR code, and Share sheet.
-- Rule-based routing by domain, hostname, URL prefix, substring, regex, or source app, with optional JavaScript URL transforms.
-- Detects profiles for Chromium browsers (Chrome, Brave, Edge, Vivaldi, Helium, etc.) and Firefox/Zen, including private windows.
-- Built-in routing for common desktop apps (Discord, Figma, Linear, Notion, Spotify, Zoom, and others).
-- Strips common tracking parameters and unwraps redirect links (Outlook SafeLinks, Google, Facebook, Slack, LinkedIn, Reddit) offline before opening.
-- Global shortcuts, macOS Services, Apple Shortcuts actions, and a `vane://` URL scheme.
+<p align="center">
+  <img src="docs/picker.png" width="680" alt="Vane floating cursor picker" />
+</p>
 
-No third-party dependencies; the release bundle is ~1.3 MB.
+Set Vane as your default browser. When you click a link anywhere on macOS, Vane strips tracking parameters, unwraps common redirects, and either sends the URL straight to the right browser, profile, or desktop app, or pops up a small picker at your cursor.
+
+## What it handles
+
+- **Browser profiles and private windows.** Detects profiles in Chromium browsers (Chrome, Brave, Edge, Vivaldi, Helium, and others) and Firefox/Zen, including private browsing targets.
+- **Rules and desktop apps.** Route by domain, hostname, URL prefix, substring, regex, or source app, with optional JavaScript URL transforms and built-in handoff to apps like Discord, Figma, Linear, Notion, Spotify, and Zoom.
+- **Offline link cleaning.** Removes common tracking parameters and unwraps Outlook SafeLinks, Google, Facebook, Slack, LinkedIn, and Reddit redirects before the link ever hits a browser.
+- **Native macOS ergonomics.** Works in Fullscreen Spaces, supports global hotkeys, macOS Services, triggering Apple Shortcuts, QR codes, and a `vane://` URL scheme.
+- **No third-party dependencies.** Pure Swift and AppKit; builds directly with Apple Command Line Tools.
+
+## Picker shortcuts
+
+| Key | Action |
+| :--- | :--- |
+| `1`–`9` or custom letter | Open in that browser or profile |
+| `Shift` + pick | Open in a private window |
+| `Ctrl` + pick | Open in the background |
+| `Cmd` + click | Always open this domain in that browser |
+| `Option` | Reveal quick actions (copy, QR code, share) |
+| `Esc` | Dismiss and return focus to the previous app |
+
+## Settings
+
+<p align="center">
+  <img src="docs/settings.png" width="680" alt="Vane settings window" />
+</p>
+
+Settings live in plain JSON at `~/Library/Application Support/Vane/config.json` and hot-reload automatically when edited.
 
 ## Build and install
 
 Requires macOS 14+ and Xcode Command Line Tools (`xcode-select --install`).
 
 ```bash
-make test     # run unit tests
-make release  # build dist/Vane.app
-make install  # copy to /Applications/Vane.app
+git clone https://github.com/harshit97/vane.git
+cd vane
+make install
 ```
 
-Open Vane, then click its menu bar icon and choose **Set Vane as Default Browser**.
+Open **Vane**, click its menu bar icon, and choose **Set Vane as Default Browser**. Run `make test` to run the test suite (`VaneCoreTests`).
 
 ## CLI
 
-`vane-cli` lets you test rules and URL cleaning from the terminal:
+Inspect how a rule matches or clean a URL from the terminal:
 
 ```bash
-dist/Vane.app/Contents/MacOS/vane-cli test "https://github.com/apple/swift?utm_source=test" --source com.tinyspeck.slackmacgap
-dist/Vane.app/Contents/MacOS/vane-cli clean "https://www.youtube.com/watch?v=dQw4w9WgXcQ&si=abc"
+/Applications/Vane.app/Contents/MacOS/vane-cli test "https://github.com/apple/swift?utm_source=test" --source com.tinyspeck.slackmacgap
+/Applications/Vane.app/Contents/MacOS/vane-cli clean "https://www.youtube.com/watch?v=dQw4w9WgXcQ&si=abc"
 ```
-
-## Config
-
-Settings live in `~/Library/Application Support/Vane/config.json` and reload automatically when edited.
 
 ## License
 
-MIT
+MIT. Inspired by [Velja](https://sindresorhus.com/velja).
