@@ -1,31 +1,92 @@
 <p align="center">
-  <img src="assets/icon.png" width="112" alt="Vane" />
+  <img src="assets/icon.png" width="96" alt="" />
 </p>
 
 <h1 align="center">Vane</h1>
 
 <p align="center">
-  Open every link on your Mac in the right browser.
+  Work links open in your work profile. Everything else doesn't.
 </p>
 
 <p align="center">
-  <img src="assets/picker.png" width="640" alt="Vane floating browser picker" />
+  <img src="assets/demo.gif" width="760" alt="Clicking a GitHub link in a chat app opens Vane's picker at the cursor. Pressing 2 opens the link in the Work profile. Clicking a Zoom link opens Zoom without asking." />
 </p>
 
-Free, open-source macOS browser router written in plain Swift and AppKit (~12 MB idle RAM, zero third-party dependencies). Work links go to one browser, personal stuff to another, and Figma or Zoom links open straight in their apps. Set Vane as your default browser and it routes links automatically or pops up a small picker right under your cursor.
+Your Mac sends every link to one default browser, usually in whichever profile you used last. Vane takes that spot instead. It sends each link to the right browser, profile, or app, and when it isn't sure, it asks with a small picker at your cursor.
+
+It's free, open source, and a 2 MB native app with no dependencies.
 
 ## Install
 
-Requires macOS 14+ on Apple Silicon.
+You need macOS 14 or later on Apple Silicon.
 
 ```bash
 brew install --cask harshit97/tap/vane
 xattr -dr com.apple.quarantine /Applications/Vane.app
 ```
 
-Vane is ad-hoc signed, so macOS will say it is damaged until you clear quarantine once with the `xattr` line above. You can also grab the `.dmg` from [Releases](https://github.com/harshit97/vane/releases/latest) and drag Vane into Applications.
+Then open Vane, click its menu bar icon, and set it as your default browser.
 
-To build from source instead (requires only `xcode-select --install`, no Xcode):
+**Why the second command?** Vane isn't notarized, because that needs a paid Apple developer account. Without it, macOS says a downloaded app is damaged. The command tells macOS you trust this one. You can also [build it yourself](#build-from-source), which skips the warning.
+
+Prefer a `.dmg`? Get it from [Releases](https://github.com/harshit97/vane/releases/latest), drag Vane into Applications, and run the same `xattr` command.
+
+## Pick a browser with one key
+
+| Press | To |
+| --- | --- |
+| `1`-`9`, or a letter you choose | Open in that browser or profile |
+| `Shift` + pick | Open in a private window |
+| `Ctrl` + pick | Open in the background |
+| `Cmd` + pick | Always open this domain there |
+| `Esc` | Close without opening |
+
+Chrome, Brave, Edge, Vivaldi, Helium, Firefox, and Zen profiles show up on their own. The picker also copies the link, so it's ready to paste. Local `.html` files work too.
+
+## Stop picking with rules
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/rules-dark.png" />
+    <img src="assets/rules-light.png" width="600" alt="Vane's rules: GitHub links from Slack open in Chrome's Work profile, other GitHub links open in the Personal profile, and YouTube opens in Safari" />
+  </picture>
+</p>
+
+Match links by domain, path, regex, or the app you clicked in. Vane can also hand links straight to desktop apps such as Zoom, Figma, Linear, Notion, Discord, and Spotify. Turn those on under Settings → Apps.
+
+## Cleaner links
+
+Vane removes tracking parameters and unwraps redirects from Outlook SafeLinks, Proofpoint, Google, Facebook, Slack, and Reddit before the page opens.
+
+```text
+in:  https://nam01.safelinks.protection.outlook.com/?url=https%3A%2F%2Fgithub.com%2Facme%2Fcheckout%3Futm_source%3Dmail&data=05
+out: https://github.com/acme/checkout
+```
+
+This all happens on your Mac. Vane only goes online if you turn on short link expansion, which asks services like `t.co` and `bit.ly` where a link leads.
+
+## See why a link opened where it did
+
+The routing log in the menu bar shows what happened to each recent link. You can also test a link from the terminal (output trimmed):
+
+```console
+$ vane test "https://github.com/acme/checkout/pull/482?utm_source=slack" --source com.tinyspeck.slackmacgap
+Final URL    : https://github.com/acme/checkout/pull/482
+Destination  : browser:com.google.Chrome:Profile 1
+Matched Rule : GitHub from Slack
+Trace:
+  • Source app: com.tinyspeck.slackmacgap
+  • Stripped tracking params -> https://github.com/acme/checkout/pull/482
+  • Matched rule (before built-in): 'GitHub from Slack' -> browser:com.google.Chrome:Profile 1
+```
+
+Homebrew adds `vane` to your `PATH`. Otherwise, run `/Applications/Vane.app/Contents/MacOS/vane-cli`.
+
+Your settings are one file, `~/Library/Application Support/Vane/config.json`. Vane picks up edits as soon as you save.
+
+## Build from source
+
+You need Apple's command line tools (`xcode-select --install`), but not Xcode.
 
 ```bash
 git clone https://github.com/harshit97/vane.git
@@ -33,35 +94,7 @@ cd vane
 make install
 ```
 
-Open Vane, click its menu bar icon, and set it as your default browser.
-
-## What it does
-
-- Pops up at your cursor. Hit `1`-`9` (or custom letters) to pick a browser, `Shift` for a private window, `Ctrl` to open in the background, or `Cmd+Click` to always open that domain there.
-- Finds your Chromium (Chrome, Brave, Edge, Vivaldi, Helium, etc.) and Firefox/Zen profiles automatically.
-- Routes links by domain, path, regex, or which app you clicked from, and hands off links to desktop apps like Figma, Linear, Notion, Discord, Spotify, and Zoom.
-- Strips tracking parameters and unwraps Outlook SafeLinks, Google, Facebook, Slack, and Reddit redirects offline before the page loads (plus opt-in short-URL expansion for `t.co`, `bit.ly`, and custom domains).
-- Includes JavaScript URL transforms, offline QR code handoff to your phone, global clipboard hotkeys, macOS Services, and a live routing log.
-
-```text
-in:  https://www.youtube.com/watch?v=dQw4w9WgXcQ&si=abc&utm_source=share
-out: https://www.youtube.com/watch?v=dQw4w9WgXcQ
-```
-
-## Settings
-
-<p align="center">
-  <img src="assets/settings.png" width="640" alt="Vane settings" />
-</p>
-
-Everything lives in `~/Library/Application Support/Vane/config.json` and reloads live when edited. Test rules or clean URLs from the terminal with the bundled CLI (`vane` is linked on your `PATH` by Homebrew, or at `/Applications/Vane.app/Contents/MacOS/vane-cli` for `.dmg`/source installs):
-
-```bash
-vane test "https://github.com/apple/swift?utm_source=test"
-vane clean "https://www.youtube.com/watch?v=dQw4w9WgXcQ&si=abc&utm_source=share"
-```
-
-Run `make test` to execute the unit test suite (zero Xcode required).
+`make test` runs the tests.
 
 ## License
 
