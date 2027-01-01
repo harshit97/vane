@@ -1,6 +1,5 @@
 import AppKit
 import Foundation
-import UniformTypeIdentifiers
 import VaneCore
 
 @MainActor
@@ -11,7 +10,6 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
         case apps
         case prompt
         case rules
-        case extras
         case advanced
 
         var title: String {
@@ -21,7 +19,6 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
             case .apps: return "Apps"
             case .prompt: return "Prompt"
             case .rules: return "Rules"
-            case .extras: return "Extras"
             case .advanced: return "Advanced"
             }
         }
@@ -33,7 +30,6 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
             case .apps: return "app.badge.checkmark"
             case .prompt: return "list.bullet"
             case .rules: return "arrow.triangle.branch"
-            case .extras: return "sparkles"
             case .advanced: return "gearshape.2"
             }
         }
@@ -44,21 +40,18 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
 
         var preferredHeight: CGFloat {
             switch self {
-            case .general: return 360
+            case .general: return 240
             case .browsers: return 296
-            case .apps: return 500
-            case .prompt: return 360
+            case .apps: return 400
+            case .prompt: return 250
             case .rules: return 460
-            case .extras: return 360
-            case .advanced: return 500
+            case .advanced: return 406
             }
         }
     }
 
     private let configStore: ConfigStore
     private let browserService: BrowserService
-    private let ruleEngine: RuleEngine
-    private let historyStore: HistoryStore
     private let hotkeyManager: GlobalHotkeyManager?
     private let onPreviewPrompt: () -> Void
     public var onClose: (() -> Void)?
@@ -67,23 +60,22 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
     private let containerView = NSView()
     private var activeSheet: NSWindowController?
     private var rulesTableStack: NSStackView?
+    /// The config the current pane shows, so edits made in this window don't rebuild it and drop keyboard focus.
+    private var renderedConfig: VaneConfig
 
     public init(
         configStore: ConfigStore,
         browserService: BrowserService,
-        ruleEngine: RuleEngine,
-        historyStore: HistoryStore,
         hotkeyManager: GlobalHotkeyManager? = nil,
         initialTab: Tab = .browsers,
         onPreviewPrompt: @escaping () -> Void
     ) {
         self.configStore = configStore
         self.browserService = browserService
-        self.ruleEngine = ruleEngine
-        self.historyStore = historyStore
         self.hotkeyManager = hotkeyManager
         self.onPreviewPrompt = onPreviewPrompt
         self.currentTab = initialTab
+        self.renderedConfig = configStore.config
 
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 540, height: initialTab.preferredHeight),
@@ -118,7 +110,17 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
         return containerView.subviews.first?.subviews.compactMap { $0 as? NSScrollView }.first
     }
 
-    public func refreshFromConfig() {
+    private func updateConfig(_ transform: (inout VaneConfig) -> Void) {
+        configStore.update(transform)
+        transform(&renderedConfig)
+    }
+
+    public func refreshIfConfigChanged() {
+        guard configStore.config != renderedConfig else { return }
+        reloadCurrentTab()
+    }
+
+    public func reloadCurrentTab() {
         guard window?.isVisible == true, activeSheet == nil else { return }
         let savedOrigin = currentScrollView()?.contentView.bounds.origin
         selectTab(currentTab, animate: false)
@@ -179,6 +181,7 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
 
     public func selectTab(_ tab: Tab, animate: Bool) {
         currentTab = tab
+        renderedConfig = configStore.config
         window?.title = tab.title
         window?.toolbar?.selectedItemIdentifier = tab.toolbarID
 
@@ -194,7 +197,6 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
         case .apps: paneView = buildAppsPane()
         case .prompt: paneView = buildPromptPane()
         case .rules: paneView = buildRulesPane()
-        case .extras: paneView = buildExtrasPane()
         case .advanced: paneView = buildAdvancedPane()
         }
 
@@ -234,37 +236,18 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
                         message: error.localizedDescription
                     )
                 }
-                self?.selectTab(.general, animate: false)
+                self?.reloadCurrentTab()
             }
         }
         defaultBtn.isEnabled = !isDefault
 
         let launchCheck = SettingsUI.checkbox(isOn: cfg.launchAtLogin) { [weak self] on in
-            self?.configStore.update { $0.launchAtLogin = on }
-        }
-
-        let iconStyles = MenuBarIconStyle.allCases
-        let iconPopup = SettingsUI.popup(
-            titles: iconStyles.map(\.displayName),
-            images: iconStyles.map { MenuBarController.makeMenuBarIcon(style: $0) },
-            selectedIndex: iconStyles.firstIndex(of: cfg.menuBarIconStyle) ?? 0
-        ) { [weak self] idx in
-            guard idx >= 0 && idx < iconStyles.count else { return }
-            self?.configStore.update { $0.menuBarIconStyle = iconStyles[idx] }
+            self?.updateConfig { $0.launchAtLogin = on }
         }
 
         let showIconCheck = SettingsUI.checkbox(isOn: cfg.showMenuBarIcon) { [weak self] on in
-            self?.configStore.update { $0.showMenuBarIcon = on }
+            self?.updateConfig { $0.showMenuBarIcon = on }
         }
-
-        let importBtn = SettingsUI.button(title: "Import…", controlSize: .small) { [weak self] in
-            self?.importConfig()
-        }
-        let exportBtn = SettingsUI.button(title: "Export…", controlSize: .small) { [weak self] in
-            self?.exportConfig()
-        }
-        let ioStack = NSStackView(views: [importBtn, exportBtn])
-        ioStack.spacing = 6
 
         let card1 = SettingsUI.makeCard(rows: [
             SettingsUI.makeRow(
@@ -276,16 +259,10 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
         ])
 
         let card2 = SettingsUI.makeCard(rows: [
-            SettingsUI.makeRow(title: "Menu bar icon", trailing: iconPopup),
             SettingsUI.makeRow(
                 title: "Show menu bar icon",
                 subtitle: "If hidden, launch Vane again to reveal it for 5 seconds.",
                 trailing: showIconCheck
-            ),
-            SettingsUI.makeRow(
-                title: "Configuration",
-                subtitle: configStore.configURL.path,
-                trailing: ioStack
             )
         ])
 
@@ -305,12 +282,11 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
         SettingsUI.populateDestinationPopUp(
             primaryPopup,
             browserService: browserService,
-            selected: cfg.primaryDestination,
-            includePrompt: true
+            selected: cfg.primaryDestination
         )
         SettingsUI.bind(primaryPopup) { [weak self, weak primaryPopup] in
-            guard let box = primaryPopup?.selectedItem?.representedObject as? DestinationBox else { return }
-            self?.configStore.update { $0.primaryDestination = box.destination }
+            guard let destination = primaryPopup?.selectedItem?.representedObject as? Destination else { return }
+            self?.updateConfig { $0.primaryDestination = destination }
         }
 
         let altPopup = NSPopUpButton()
@@ -318,12 +294,11 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
         SettingsUI.populateDestinationPopUp(
             altPopup,
             browserService: browserService,
-            selected: cfg.alternativeDestination,
-            includePrompt: true
+            selected: cfg.alternativeDestination
         )
         SettingsUI.bind(altPopup) { [weak self, weak altPopup] in
-            guard let box = altPopup?.selectedItem?.representedObject as? DestinationBox else { return }
-            self?.configStore.update { $0.alternativeDestination = box.destination }
+            guard let destination = altPopup?.selectedItem?.representedObject as? Destination else { return }
+            self?.updateConfig { $0.alternativeDestination = destination }
         }
 
         let chooseBtn = SettingsUI.button(title: "Choose…") { [weak self] in
@@ -343,7 +318,6 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
         }
         let rescanBtn = SettingsUI.button(title: "Rescan Browsers") { [weak self] in
             guard let self else { return }
-            self.browserService.clearIconCache()
             self.browserService.refresh(customAppPaths: self.configStore.config.customAppPaths)
             self.selectTab(.browsers, animate: false)
         }
@@ -377,7 +351,7 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
         let cfg = configStore.config
         let stack = makePaneStack()
 
-        let note = NSTextField(wrappingLabelWithString: "Open links for specific web services directly in their native desktop app or a chosen browser. For routing links clicked inside an app (like Slack), use a Rule with Source Apps.")
+        let note = NSTextField(wrappingLabelWithString: "Open links for web services whose desktop app you have installed in that app or a chosen browser. For routing links clicked inside an app (like Slack), use a Rule with Source Apps.")
         note.font = NSFont.systemFont(ofSize: 11.5)
         note.textColor = .secondaryLabelColor
         addFullWidth(note, to: stack)
@@ -386,25 +360,26 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
         for def in BuiltInAppsRegistry.all {
             let appID = def.id
             let installedDesktopID = def.candidateBundleIDs.first { browserService.installedBundleIDs.contains($0) }
-            let extra: (name: String, bundleID: String)? = installedDesktopID.map { (def.name, $0) }
+            guard installedDesktopID != nil || cfg.builtInAppOverrides[appID] != nil else { continue }
+            let desktopApp: (name: String, bundleID: String)? = installedDesktopID.map { (def.name, $0) }
             let currentDest = cfg.builtInAppOverrides[appID]
             let defaultLabel = "Default (\(browserService.displayName(for: cfg.primaryDestination)))"
 
-            let popup = LazyDestinationPopUpButton(
+            let popup = NSPopUpButton()
+            SettingsUI.populateDestinationPopUp(
+                popup,
                 browserService: browserService,
                 selected: currentDest,
-                includePrompt: true,
-                includeCopyURL: false,
-                includeDefaultPlaceholder: defaultLabel,
-                extraAppDestination: extra
+                defaultTitle: defaultLabel,
+                desktopApp: desktopApp
             )
             popup.controlSize = .small
             popup.widthAnchor.constraint(equalToConstant: 210).isActive = true
             SettingsUI.bind(popup) { [weak self, weak popup] in
-                if let box = popup?.selectedItem?.representedObject as? DestinationBox {
-                    self?.configStore.update { $0.builtInAppOverrides[appID] = box.destination }
+                if let destination = popup?.selectedItem?.representedObject as? Destination {
+                    self?.updateConfig { $0.builtInAppOverrides[appID] = destination }
                 } else {
-                    self?.configStore.update { $0.builtInAppOverrides.removeValue(forKey: appID) }
+                    self?.updateConfig { $0.builtInAppOverrides.removeValue(forKey: appID) }
                 }
             }
 
@@ -422,30 +397,20 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
         let p = configStore.config.prompt
         let stack = makePaneStack()
 
-        let sizes = PromptIconSize.allCases
-        let sizeSeg = SettingsUI.segmented(
-            labels: sizes.map(\.displayName),
-            selectedIndex: sizes.firstIndex(of: p.iconSize) ?? 1
-        ) { [weak self] idx in
-            guard idx >= 0 && idx < sizes.count else { return }
-            self?.configStore.update { $0.prompt.iconSize = sizes[idx] }
-        }
-
         let namesCheck = SettingsUI.checkbox(isOn: p.showBrowserNames) { [weak self] on in
-            self?.configStore.update { $0.prompt.showBrowserNames = on }
+            self?.updateConfig { $0.prompt.showBrowserNames = on }
         }
         let urlCheck = SettingsUI.checkbox(isOn: p.showURL) { [weak self] on in
-            self?.configStore.update { $0.prompt.showURL = on }
+            self?.updateConfig { $0.prompt.showURL = on }
         }
         let badgeCheck = SettingsUI.checkbox(isOn: p.showProfileBadge) { [weak self] on in
-            self?.configStore.update { $0.prompt.showProfileBadge = on }
+            self?.updateConfig { $0.prompt.showProfileBadge = on }
         }
         let lockCheck = SettingsUI.checkbox(isOn: p.skipWhenScreenLocked) { [weak self] on in
-            self?.configStore.update { $0.prompt.skipWhenScreenLocked = on }
+            self?.updateConfig { $0.prompt.skipWhenScreenLocked = on }
         }
 
         let card = SettingsUI.makeCard(rows: [
-            SettingsUI.makeRow(title: "Icon size", trailing: sizeSeg),
             SettingsUI.makeRow(title: "Show browser names", trailing: namesCheck),
             SettingsUI.makeRow(title: "Show URL", trailing: urlCheck),
             SettingsUI.makeRow(
@@ -541,7 +506,7 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
             let ruleID = rule.id
 
             let check = SettingsUI.checkbox(isOn: rule.enabled) { [weak self] on in
-                self?.configStore.update { cfg in
+                self?.updateConfig { cfg in
                     if let i = cfg.rules.firstIndex(where: { $0.id == ruleID }) {
                         cfg.rules[i].enabled = on
                     }
@@ -549,7 +514,7 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
             }
 
             let destName = browserService.displayName(for: rule.destination)
-            let summaryParts = rule.urlMatchers.map { "\($0.kind.rawValue):\($0.pattern)" } + rule.sourceApps.map { "from:\($0)" }
+            let summaryParts = rule.urlMatchers.map { "\($0.kind.rawValue):\($0.pattern)" } + rule.sourceApps.map { "from:\(browserService.displayName(for: .app(bundleID: $0)))" }
             let subtitle = "\(destName)  •  " + (summaryParts.isEmpty ? "All links" : summaryParts.joined(separator: ", "))
 
             let upBtn = SettingsUI.button(title: "↑", controlSize: .small) { [weak self] in
@@ -567,7 +532,7 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
             }
 
             let delBtn = SettingsUI.button(title: "✕", controlSize: .small) { [weak self] in
-                self?.configStore.update { cfg in
+                self?.updateConfig { cfg in
                     cfg.rules.removeAll { $0.id == ruleID }
                 }
                 self?.rebuildRulesList()
@@ -589,69 +554,20 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
         card.widthAnchor.constraint(equalTo: listStack.widthAnchor).isActive = true
     }
 
-    // MARK: - 6. Extras Pane
-
-    private func buildExtrasPane() -> NSView {
-        let ex = configStore.config.extras
-        let stack = makePaneStack()
-
-        let stripOpen = SettingsUI.checkbox(isOn: ex.removeTrackingOnOpen) { [weak self] on in
-            self?.configStore.update { $0.extras.removeTrackingOnOpen = on }
-        }
-        let stripCopy = SettingsUI.checkbox(isOn: ex.removeTrackingOnCopy) { [weak self] on in
-            self?.configStore.update { $0.extras.removeTrackingOnCopy = on }
-        }
-        let mailto = SettingsUI.checkbox(isOn: ex.stripMailtoOnCopy) { [weak self] on in
-            self?.configStore.update { $0.extras.stripMailtoOnCopy = on }
-        }
-        let https = SettingsUI.checkbox(isOn: ex.forceHTTPS) { [weak self] on in
-            self?.configStore.update { $0.extras.forceHTTPS = on }
-        }
-        let songlink = SettingsUI.checkbox(isOn: ex.convertMusicToSonglink) { [weak self] on in
-            self?.configStore.update { $0.extras.convertMusicToSonglink = on }
-        }
-
-        let card = SettingsUI.makeCard(rows: [
-            SettingsUI.makeRow(
-                title: "Remove tracking parameters when opening links",
-                subtitle: "Strips 200+ UTM, click-ID, and site-specific tracking params offline.",
-                trailing: stripOpen
-            ),
-            SettingsUI.makeRow(
-                title: "Remove tracking parameters when copying links",
-                trailing: stripCopy
-            ),
-            SettingsUI.makeRow(
-                title: "Remove leading “mailto:” when copying email addresses",
-                trailing: mailto
-            ),
-            SettingsUI.makeRow(
-                title: "Force opened links to be HTTPS",
-                subtitle: "Upgrades unmatched http:// links (excludes localhost & local network addresses).",
-                trailing: https
-            ),
-            SettingsUI.makeRow(
-                title: "Convert copied music links to Songlink",
-                subtitle: "Supports Apple Music, Spotify, TIDAL, and Deezer.",
-                trailing: songlink
-            )
-        ])
-
-        addFullWidth(card, to: stack)
-        return SettingsUI.makeScrollable(stack)
-    }
-
-    // MARK: - 7. Advanced Pane
+    // MARK: - 6. Advanced Pane
 
     private func buildAdvancedPane() -> NSView {
         let adv = configStore.config.advanced
         let stack = makePaneStack()
 
+        let trackingCheck = SettingsUI.checkbox(isOn: adv.removeTrackingParameters) { [weak self] on in
+            self?.updateConfig { $0.advanced.removeTrackingParameters = on }
+        }
         let unwrapCheck = SettingsUI.checkbox(isOn: adv.unwrapRedirectsOffline) { [weak self] on in
-            self?.configStore.update { $0.advanced.unwrapRedirectsOffline = on }
+            self?.updateConfig { $0.advanced.unwrapRedirectsOffline = on }
         }
         let expandOnlineCheck = SettingsUI.checkbox(isOn: adv.expandShortURLsOnline) { [weak self] on in
-            self?.configStore.update { $0.advanced.expandShortURLsOnline = on }
+            self?.updateConfig { $0.advanced.expandShortURLsOnline = on }
         }
         let shortenersBtn = SettingsUI.button(title: "Custom Domains…", controlSize: .small) { [weak self] in
             self?.editShorteners()
@@ -659,61 +575,25 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
         let expandTrailing = NSStackView(views: [expandOnlineCheck, shortenersBtn])
         expandTrailing.spacing = 8
 
-        let globalJSCheck = SettingsUI.checkbox(isOn: adv.globalTransformEnabled) { [weak self] on in
-            self?.configStore.update { $0.advanced.globalTransformEnabled = on }
-        }
-        let globalJSBtn = SettingsUI.button(title: "Edit Script…", controlSize: .small) { [weak self] in
-            self?.editGlobalScript()
-        }
-        let globalJSTrailing = NSStackView(views: [globalJSCheck, globalJSBtn])
-        globalJSTrailing.spacing = 8
-
         let hkMenu = ShortcutRecorderButton(spec: adv.hotkeys.toggleMenu)
         hkMenu.onChange = { [weak self] spec in
-            self?.configStore.update { $0.advanced.hotkeys.toggleMenu = spec }
+            self?.updateConfig { $0.advanced.hotkeys.toggleMenu = spec }
         }
         let hkClipPrimary = ShortcutRecorderButton(spec: adv.hotkeys.openClipboardPrimary)
         hkClipPrimary.onChange = { [weak self] spec in
-            self?.configStore.update { $0.advanced.hotkeys.openClipboardPrimary = spec }
+            self?.updateConfig { $0.advanced.hotkeys.openClipboardPrimary = spec }
         }
         let hkClipAlt = ShortcutRecorderButton(spec: adv.hotkeys.openClipboardAlternative)
         hkClipAlt.onChange = { [weak self] spec in
-            self?.configStore.update { $0.advanced.hotkeys.openClipboardAlternative = spec }
-        }
-
-        let histCheck = NSButton(checkboxWithTitle: "", target: nil, action: nil)
-        histCheck.state = adv.storeHistory ? .on : .off
-        SettingsUI.bind(histCheck) { [weak self, weak histCheck] in
-            guard let self, let histCheck else { return }
-            let turningOn = (histCheck.state == .on)
-            if turningOn {
-                self.configStore.update { $0.advanced.storeHistory = true }
-                return
-            }
-            let existingCount = self.historyStore.historyEntries().count
-            guard existingCount > 0, let win = self.window else {
-                self.configStore.update { $0.advanced.storeHistory = false }
-                self.historyStore.clearHistory()
-                return
-            }
-            let alert = NSAlert()
-            alert.alertStyle = .warning
-            alert.messageText = "Clear saved link history?"
-            alert.informativeText = "Disabling history will permanently remove \(existingCount) saved \(existingCount == 1 ? "entry" : "entries")."
-            alert.addButton(withTitle: "Disable & Clear")
-            alert.addButton(withTitle: "Cancel")
-            alert.beginSheetModal(for: win) { [weak self, weak histCheck] response in
-                guard let self else { return }
-                if response == .alertFirstButtonReturn {
-                    self.configStore.update { $0.advanced.storeHistory = false }
-                    self.historyStore.clearHistory()
-                } else {
-                    histCheck?.state = .on
-                }
-            }
+            self?.updateConfig { $0.advanced.hotkeys.openClipboardAlternative = spec }
         }
 
         let card1 = SettingsUI.makeCard(rows: [
+            SettingsUI.makeRow(
+                title: "Remove tracking parameters",
+                subtitle: "Strips 200+ UTM, click-ID, and site-specific tracking params offline.",
+                trailing: trackingCheck
+            ),
             SettingsUI.makeRow(
                 title: "Unwrap redirect links offline",
                 subtitle: "Strips Outlook SafeLinks, Google, Facebook, Slack, Reddit, and Proofpoint wrappers locally.",
@@ -723,11 +603,6 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
                 title: "Expand short URLs online",
                 subtitle: "Sends a HEAD request to resolve t.co, bit.ly, and custom shorteners before routing.",
                 trailing: expandTrailing
-            ),
-            SettingsUI.makeRow(
-                title: "Transform all URLs before matching rules",
-                subtitle: "Runs lazy JavaScriptCore after expansion & tracking removal, before rules evaluate.",
-                trailing: globalJSTrailing
             )
         ])
 
@@ -735,10 +610,6 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
             SettingsUI.makeRow(title: "Toggle menu", trailing: hkMenu),
             SettingsUI.makeRow(title: "Open URL from clipboard with primary browser", trailing: hkClipPrimary),
             SettingsUI.makeRow(title: "Open URL from clipboard with alternative browser", trailing: hkClipAlt)
-        ])
-
-        let card3 = SettingsUI.makeCard(rows: [
-            SettingsUI.makeRow(title: "Store history of the last 100 opened links", trailing: histCheck)
         ])
 
         stack.addArrangedSubview(SettingsUI.makeSectionHeader("URL Processing"))
@@ -751,8 +622,6 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
             warn.textColor = .systemOrange
             addFullWidth(warn, to: stack)
         }
-        stack.addArrangedSubview(SettingsUI.makeSectionHeader("History"))
-        addFullWidth(card3, to: stack)
 
         return SettingsUI.makeScrollable(stack)
     }
@@ -775,51 +644,9 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
 
     // MARK: - Sheet Actions
 
-    private func exportConfig() {
-        guard let win = window else { return }
-        let panel = NSSavePanel()
-        panel.nameFieldStringValue = "vane-config.json"
-        panel.allowedContentTypes = [.json]
-        panel.beginSheetModal(for: win) { [weak self] resp in
-            guard resp == .OK, let url = panel.url, let self else { return }
-            do {
-                let data = try self.configStore.exportJSON()
-                try data.write(to: url, options: .atomic)
-            } catch {
-                SettingsUI.presentErrorSheet(
-                    on: self.window,
-                    title: "Could not export configuration",
-                    message: error.localizedDescription
-                )
-            }
-        }
-    }
-
-    private func importConfig() {
-        guard let win = window else { return }
-        let panel = NSOpenPanel()
-        panel.allowedContentTypes = [.json]
-        panel.beginSheetModal(for: win) { [weak self] resp in
-            guard resp == .OK, let url = panel.url, let self else { return }
-            do {
-                let data = try Data(contentsOf: url)
-                try self.configStore.importJSON(data)
-                self.selectTab(self.currentTab, animate: false)
-            } catch {
-                SettingsUI.presentErrorSheet(
-                    on: self.window,
-                    title: "Could not import configuration",
-                    message: error.localizedDescription
-                )
-            }
-        }
-    }
-
     private func openShownBrowsersSheet() {
         guard let win = window else { return }
-        let sheet = ShownBrowsersSheetController(configStore: configStore, browserService: browserService) { [weak self] in
-            self?.selectTab(.browsers, animate: false)
-        }
+        let sheet = ShownBrowsersSheetController(configStore: configStore, browserService: browserService)
         presentSheet(sheet, on: win)
     }
 
@@ -831,11 +658,9 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
         )
         let sheet = RuleEditorSheetController(
             rule: newRule,
-            browserService: browserService,
-            ruleEngine: ruleEngine
+            browserService: browserService
         ) { [weak self] saved in
-            self?.configStore.update { $0.rules.append(saved) }
-            self?.rebuildRulesList()
+            self?.updateConfig { $0.rules.append(saved) }
         }
         presentSheet(sheet, on: win)
     }
@@ -845,21 +670,19 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
               let existing = configStore.config.rules.first(where: { $0.id == id }) else { return }
         let sheet = RuleEditorSheetController(
             rule: existing,
-            browserService: browserService,
-            ruleEngine: ruleEngine
+            browserService: browserService
         ) { [weak self] updated in
-            self?.configStore.update { cfg in
+            self?.updateConfig { cfg in
                 if let i = cfg.rules.firstIndex(where: { $0.id == updated.id }) {
                     cfg.rules[i] = updated
                 }
             }
-            self?.rebuildRulesList()
         }
         presentSheet(sheet, on: win)
     }
 
     private func moveRule(id: UUID, offset: Int) {
-        configStore.update { cfg in
+        updateConfig { cfg in
             guard let i = cfg.rules.firstIndex(where: { $0.id == id }) else { return }
             let target = i + offset
             guard target >= 0 && target < cfg.rules.count else { return }
@@ -884,21 +707,8 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
                 .split(separator: ",")
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
                 .filter { !$0.isEmpty }
-            self.configStore.update { $0.advanced.customShortenerDomains = domains }
+            self.updateConfig { $0.advanced.customShortenerDomains = domains }
         }
-    }
-
-    private func editGlobalScript() {
-        guard let win = window else { return }
-        let sheet = ScriptEditorSheetController(
-            title: "Global Pre-Rule URL Transform",
-            initialScript: configStore.config.advanced.globalTransformScript,
-            sampleURL: "https://example.com/redirect?target=https://github.com",
-            ruleEngine: ruleEngine
-        ) { [weak self] newScript in
-            self?.configStore.update { $0.advanced.globalTransformScript = newScript }
-        }
-        presentSheet(sheet, on: win)
     }
 
     private func presentSheet(_ sheet: NSWindowController, on window: NSWindow) {
@@ -906,6 +716,7 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
         activeSheet = sheet
         window.beginSheet(sheetWindow) { [weak self] _ in
             self?.activeSheet = nil
+            self?.reloadCurrentTab()
         }
     }
 }

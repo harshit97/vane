@@ -1,45 +1,40 @@
 import AppKit
 import Foundation
-import ServiceManagement
 import VaneCore
 
 @MainActor
 public final class AppDelegate: NSObject, NSApplicationDelegate {
     public let configStore = ConfigStore()
     public let browserService = BrowserService()
-    public let ruleEngine = RuleEngine()
     public private(set) lazy var launcher = BrowserLauncher(browserService: browserService)
     public private(set) lazy var pickerController = PickerPanelController(browserService: browserService)
     public private(set) lazy var menuBarController = MenuBarController(configStore: configStore, browserService: browserService)
     public private(set) lazy var hotkeyManager = GlobalHotkeyManager()
-    public private(set) lazy var historyStore = HistoryStore(loadPersisted: configStore.config.advanced.storeHistory)
+    private let routingLog = RoutingLog()
 
     // Strictly on-demand window controllers — deallocated immediately on windowWillClose to keep RSS < 15 MB.
     private var settingsController: SettingsWindowController?
-    private var logController: LogAndHistoryWindowController?
-    private var historyController: LogAndHistoryWindowController?
+    private var logController: RoutingLogWindowController?
 
     private var isScreenLocked: Bool = false
     private var hasFinishedLaunching: Bool = false
-    private var isHotkeyManagerLoaded: Bool = false
-    private var pendingAppleEvents: [PendingAppleEvent] = []
+    private var pendingLinks: [PendingLink] = []
     private var promptQueue: [PendingPromptRequest] = []
     private var isShowingPrompt: Bool = false
     private lazy var lastAppliedConfig: VaneConfig = configStore.config
     private lazy var linkDetector: NSDataDetector? = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue)
 
-    private enum PendingAppleEvent {
-        case route(url: URL, sourceBundleID: String?, isFn: Bool, isOption: Bool, isAirDrop: Bool)
-        case showSettings
-        case showPreview
+    private struct PendingLink {
+        let url: URL
+        let sourceBundleID: String?
+        let isFn: Bool
     }
 
     private struct PendingPromptRequest {
         let url: URL
         let config: VaneConfig
-        let isPreview: Bool
+        /// Nil when previewing the prompt.
         let decision: RouteDecision?
-        let originalURL: URL
         let sourceAppBundleID: String?
         let openInBackground: Bool
     }
@@ -91,9 +86,6 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         menuBarController.onOpenSettings = { [weak self] in
             self?.showSettingsWindow()
         }
-        menuBarController.onOpenHistory = { [weak self] in
-            self?.showHistoryWindow()
-        }
         menuBarController.onOpenLog = { [weak self] in
             self?.showLogWindow()
         }
@@ -105,7 +97,6 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         // Wire up global hotkeys
-        isHotkeyManagerLoaded = true
         hotkeyManager.onAction = { [weak self] action in
             guard let self else { return }
             switch action {
@@ -117,17 +108,11 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.openClipboardURL(useAlternative: true)
             }
         }
-        hotkeyManager.onRegistrationsChanged = { [weak self] in
-            self?.settingsController?.refreshFromConfig()
-        }
         hotkeyManager.apply(configStore.config.advanced.hotkeys)
 
         // Wire up live log updates
-        historyStore.onUpdate = { [weak self] in
-            DispatchQueue.main.async {
-                self?.logController?.reloadData()
-                self?.historyController?.reloadData()
-            }
+        routingLog.onUpdate = { [weak self] in
+            self?.logController?.reloadData()
         }
 
         // Screen lock observer (zero polling)
@@ -142,25 +127,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         lastAppliedConfig = configStore.config
         syncLaunchAtLogin(enabled: configStore.config.launchAtLogin)
 
-        // Drain any Apple Events queued during cold launch now that browsers/config/wiring are ready
+        // Route any links queued during cold launch now that browsers/config/wiring are ready
         hasFinishedLaunching = true
-        let queued = pendingAppleEvents
-        pendingAppleEvents.removeAll()
-        for pending in queued {
-            switch pending {
-            case .route(let url, let sourceBundleID, let isFn, let isOption, let isAirDrop):
-                routeURL(
-                    url,
-                    sourceAppBundleID: sourceBundleID,
-                    isFnPressed: isFn,
-                    isOptionPressed: isOption,
-                    isAirDrop: isAirDrop
-                )
-            case .showSettings:
-                showSettingsWindow()
-            case .showPreview:
-                showPreviewPrompt()
-            }
+        let queued = pendingLinks
+        pendingLinks.removeAll()
+        for link in queued {
+            routeURL(link.url, sourceAppBundleID: link.sourceBundleID, isFnPressed: link.isFn)
         }
 
         // Surface any corrupt config load error after startup wiring completes
@@ -197,9 +169,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
     public func applicationWillTerminate(_ notification: Notification) {
         configStore.stopWatching()
-        if isHotkeyManagerLoaded {
-            hotkeyManager.invalidate()
-        }
+        hotkeyManager.invalidate()
     }
 
     public func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -221,24 +191,20 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         let prev = lastAppliedConfig
         lastAppliedConfig = cfg
 
-        if cfg.showMenuBarIcon != prev.showMenuBarIcon || cfg.menuBarIconStyle != prev.menuBarIconStyle {
+        if cfg.showMenuBarIcon != prev.showMenuBarIcon {
             menuBarController.applyVisibility()
         }
         if cfg.advanced.hotkeys != prev.advanced.hotkeys {
+            let previousFailures = hotkeyManager.failedRegistrations
             hotkeyManager.apply(cfg.advanced.hotkeys)
-        }
-        let hadTransforms = prev.advanced.globalTransformEnabled || prev.rules.contains(where: { $0.transformEnabled })
-        let hasTransforms = cfg.advanced.globalTransformEnabled || cfg.rules.contains(where: { $0.transformEnabled })
-        if hadTransforms && !hasTransforms {
-            ruleEngine.transformer.releaseIfUnused()
-        }
-        if cfg.advanced.storeHistory && !prev.advanced.storeHistory {
-            historyStore.loadFromDisk()
+            if hotkeyManager.failedRegistrations != previousFailures {
+                settingsController?.reloadCurrentTab()
+            }
         }
         if cfg.launchAtLogin != prev.launchAtLogin {
             syncLaunchAtLogin(enabled: cfg.launchAtLogin)
         }
-        settingsController?.refreshFromConfig()
+        settingsController?.refreshIfConfigChanged()
     }
 
     private func syncLaunchAtLogin(enabled: Bool) {
@@ -270,12 +236,6 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         } else {
             try? FileManager.default.removeItem(at: plistURL)
         }
-
-        // Always unregister legacy SMAppService.mainApp so Vane never double-launches.
-        let service = SMAppService.mainApp
-        if service.status == .enabled {
-            try? service.unregister()
-        }
     }
 
     @objc private func screenDidLock() { isScreenLocked = true }
@@ -285,24 +245,6 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private static func hasControlCharacters(_ str: String) -> Bool {
         str.unicodeScalars.contains { $0.value < 0x20 || $0.value == 0x7F }
-    }
-
-    private static func isAllowedRoutableURL(_ url: URL, allowMailto: Bool) -> Bool {
-        let raw = url.absoluteString
-        guard !raw.isEmpty, !raw.hasPrefix("-"), !hasControlCharacters(raw),
-              let scheme = url.scheme?.lowercased() else {
-            return false
-        }
-        if scheme == "http" || scheme == "https" {
-            guard let host = url.host, !host.isEmpty, !host.hasPrefix("-") else {
-                return false
-            }
-            return true
-        }
-        if allowMailto && scheme == "mailto" {
-            return true
-        }
-        return false
     }
 
     @objc private func handleGetURLEvent(_ event: NSAppleEventDescriptor, withReplyEvent replyEvent: NSAppleEventDescriptor) {
@@ -316,40 +258,30 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
         // Extract sender app bundle ID from AppleEvent PID attribute
         let sourceBundleID = extractSourceAppBundleID(from: event)
-        let isAirDrop = (sourceBundleID?.lowercased() == "com.apple.sharingd")
-        let flags = NSEvent.modifierFlags
-        let isFn = flags.contains(.function)
-        let isOption = flags.contains(.option)
+        let isFn = NSEvent.modifierFlags.contains(.function)
 
-        // Handle custom vane:// URL scheme
-        if url.scheme?.lowercased() == "vane" {
-            handleVaneSchemeURL(url, sourceBundleID: sourceBundleID, isFn: isFn, isOption: isOption)
-            return
-        }
-
-        guard Self.isAllowedRoutableURL(url, allowMailto: true) else {
+        guard BrowserDiscovery.isValidLaunchURL(url) else {
             NSLog("Vane rejected disallowed incoming URL scheme: %@", url.scheme ?? "(none)")
             return
         }
 
         guard hasFinishedLaunching else {
-            pendingAppleEvents.append(.route(
-                url: url,
-                sourceBundleID: sourceBundleID,
-                isFn: isFn,
-                isOption: isOption,
-                isAirDrop: isAirDrop
-            ))
+            pendingLinks.append(PendingLink(url: url, sourceBundleID: sourceBundleID, isFn: isFn))
             return
         }
 
-        routeURL(
-            url,
-            sourceAppBundleID: sourceBundleID,
-            isFnPressed: isFn,
-            isOptionPressed: isOption,
-            isAirDrop: isAirDrop
-        )
+        routeURL(url, sourceAppBundleID: sourceBundleID, isFnPressed: isFn)
+    }
+
+    public func application(_ application: NSApplication, open urls: [URL]) {
+        let isFn = NSEvent.modifierFlags.contains(.function)
+        for url in urls where url.isFileURL {
+            guard hasFinishedLaunching else {
+                pendingLinks.append(PendingLink(url: url, sourceBundleID: nil, isFn: isFn))
+                continue
+            }
+            routeURL(url, sourceAppBundleID: nil, isFnPressed: isFn)
+        }
     }
 
     private func extractSourceAppBundleID(from event: NSAppleEventDescriptor) -> String? {
@@ -369,67 +301,16 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         return nil
     }
 
-    private func handleVaneSchemeURL(_ url: URL, sourceBundleID: String?, isFn: Bool, isOption: Bool) {
-        let host = url.host?.lowercased() ?? ""
-        switch host {
-        case "settings":
-            if hasFinishedLaunching {
-                showSettingsWindow()
-            } else {
-                pendingAppleEvents.append(.showSettings)
-            }
-        case "preview":
-            if hasFinishedLaunching {
-                showPreviewPrompt()
-            } else {
-                pendingAppleEvents.append(.showPreview)
-            }
-        case "open":
-            guard let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
-                  let targetStr = comps.queryItems?.first(where: { $0.name == "url" })?.value,
-                  !targetStr.isEmpty,
-                  !targetStr.hasPrefix("-"),
-                  !Self.hasControlCharacters(targetStr),
-                  let targetURL = URL(string: targetStr),
-                  Self.isAllowedRoutableURL(targetURL, allowMailto: false) else {
-                NSLog("Vane rejected invalid vane://open target")
-                return
-            }
-            // Do not trust unauthenticated `source=extension` query parameter to bypass rules or force privileged behavior.
-            guard hasFinishedLaunching else {
-                pendingAppleEvents.append(.route(
-                    url: targetURL,
-                    sourceBundleID: sourceBundleID,
-                    isFn: isFn,
-                    isOption: isOption,
-                    isAirDrop: false
-                ))
-                return
-            }
-            routeURL(
-                targetURL,
-                sourceAppBundleID: sourceBundleID,
-                isFnPressed: isFn,
-                isOptionPressed: isOption,
-                isAirDrop: false
-            )
-        default:
-            NSLog("Vane ignored unknown vane:// action: %@", host)
-        }
-    }
-
     // MARK: - Core Routing Entrypoint
 
     public func routeURL(
         _ url: URL,
         sourceAppBundleID: String?,
         isFnPressed: Bool = false,
-        isOptionPressed: Bool = false,
-        isAirDrop: Bool = false,
         forcePrompt: Bool = false,
         forceBackground: Bool = false
     ) {
-        guard Self.isAllowedRoutableURL(url, allowMailto: true) else {
+        guard url.isFileURL || BrowserDiscovery.isValidLaunchURL(url) else {
             NSLog("Vane rejected disallowed URL in routeURL: %@", url.scheme ?? "(none)")
             return
         }
@@ -438,7 +319,6 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
         // If opt-in online short-URL expansion is enabled and host is a known shortener, expand async first
         if cfg.advanced.expandShortURLsOnline &&
-            url.scheme?.lowercased() != "mailto" &&
             URLCleaner.isShortenerURL(url, customDomains: cfg.advanced.customShortenerDomains) {
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -454,8 +334,6 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                     originalURL: url,
                     sourceAppBundleID: sourceAppBundleID,
                     isFnPressed: isFnPressed,
-                    isOptionPressed: isOptionPressed,
-                    isAirDrop: isAirDrop,
                     forcePrompt: forcePrompt,
                     forceBackground: forceBackground,
                     preTrace: preTrace
@@ -469,8 +347,6 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             originalURL: url,
             sourceAppBundleID: sourceAppBundleID,
             isFnPressed: isFnPressed,
-            isOptionPressed: isOptionPressed,
-            isAirDrop: isAirDrop,
             forcePrompt: forcePrompt,
             forceBackground: forceBackground,
             preTrace: []
@@ -482,8 +358,6 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         originalURL: URL,
         sourceAppBundleID: String?,
         isFnPressed: Bool,
-        isOptionPressed: Bool,
-        isAirDrop: Bool,
         forcePrompt: Bool,
         forceBackground: Bool,
         preTrace: [String]
@@ -501,29 +375,17 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             originalURL: workingURL,
             sourceAppBundleID: sourceAppBundleID,
             isFnPressed: isFnPressed,
-            isOptionPressed: isOptionPressed,
-            isAirDrop: isAirDrop,
             isScreenLocked: isScreenLocked,
             selfBundleID: Bundle.main.bundleIdentifier ?? "dev.harshit.vane"
         )
 
-        var decision = ruleEngine.resolve(
+        var decision = RuleEngine.resolve(
             context: ctx,
             config: evalCfg,
             installedBundleIDs: browserService.installedBundleIDs
         )
-        if !extraPrefixTrace.isEmpty {
-            decision = RouteDecision(
-                originalURL: originalURL,
-                finalURL: decision.finalURL,
-                destination: decision.destination,
-                matchedRuleName: decision.matchedRuleName,
-                openInBackground: decision.openInBackground,
-                forceNewWindow: decision.forceNewWindow,
-                trace: extraPrefixTrace + decision.trace,
-                elapsedMicroseconds: decision.elapsedMicroseconds
-            )
-        }
+        decision.originalURL = originalURL
+        decision.trace.insert(contentsOf: extraPrefixTrace, at: 0)
 
         // Never drop a link if a configured target browser was later uninstalled: fall back to Prompt
         if case .browser(let bundleID, _, _) = decision.destination,
@@ -534,29 +396,14 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             let fallbackNote = fallbackDest == .prompt
                 ? "Target browser \(bundleID) not installed -> falling back to Prompt"
                 : "Target browser \(bundleID) not installed (screen locked) -> falling back to Alternative destination"
-            decision = RouteDecision(
-                originalURL: originalURL,
-                finalURL: decision.finalURL,
-                destination: fallbackDest,
-                matchedRuleName: decision.matchedRuleName,
-                openInBackground: decision.openInBackground,
-                forceNewWindow: decision.forceNewWindow,
-                trace: decision.trace + [fallbackNote],
-                elapsedMicroseconds: decision.elapsedMicroseconds
-            )
+            decision.destination = fallbackDest
+            decision.trace.append(fallbackNote)
         }
 
         if forcePrompt {
-            decision = RouteDecision(
-                originalURL: originalURL,
-                finalURL: decision.finalURL,
-                destination: .prompt,
-                matchedRuleName: "Forced Prompt",
-                openInBackground: forceBackground || decision.openInBackground,
-                forceNewWindow: decision.forceNewWindow,
-                trace: decision.trace + ["Forced Prompt override"],
-                elapsedMicroseconds: decision.elapsedMicroseconds
-            )
+            decision.destination = .prompt
+            decision.matchedRuleName = "Forced Prompt"
+            decision.trace.append("Forced Prompt override")
         }
 
         let openInBg = forceBackground || decision.openInBackground
@@ -565,21 +412,17 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             enqueuePrompt(PendingPromptRequest(
                 url: decision.finalURL,
                 config: cfg,
-                isPreview: false,
                 decision: decision,
-                originalURL: originalURL,
                 sourceAppBundleID: sourceAppBundleID,
                 openInBackground: openInBg
             ))
         } else {
             openAndRecord(
                 decision: decision,
-                originalURL: originalURL,
                 destination: decision.destination,
                 openInBackground: openInBg,
                 forceNewWindow: decision.forceNewWindow,
-                sourceAppBundleID: sourceAppBundleID,
-                extrasConfig: cfg.extras
+                sourceAppBundleID: sourceAppBundleID
             )
         }
     }
@@ -593,40 +436,35 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         guard !isShowingPrompt, !promptQueue.isEmpty else { return }
         isShowingPrompt = true
         let req = promptQueue.removeFirst()
+        if let decision = req.decision, !decision.finalURL.isFileURL {
+            BrowserLauncher.copyToClipboard(decision.finalURL)
+        }
 
-        pickerController.show(url: req.url, config: req.config, isPreview: req.isPreview) { [weak self] action in
+        pickerController.show(url: req.url, config: req.config, isPreview: req.decision == nil) { [weak self] action in
             guard let self else { return }
             if let decision = req.decision {
                 switch action {
                 case .open(let dest, let bg, let newWin):
                     self.openAndRecord(
                         decision: decision,
-                        originalURL: req.originalURL,
                         destination: dest,
                         openInBackground: bg || req.openInBackground,
                         forceNewWindow: newWin || decision.forceNewWindow,
-                        sourceAppBundleID: req.sourceAppBundleID,
-                        extrasConfig: req.config.extras
+                        sourceAppBundleID: req.sourceAppBundleID
                     )
 
                 case .openAndSaveDomainRule(let dest, let domain):
                     self.addQuickDomainRule(domain: domain, destination: dest)
                     self.openAndRecord(
                         decision: decision,
-                        originalURL: req.originalURL,
                         destination: dest,
                         openInBackground: req.openInBackground,
                         forceNewWindow: decision.forceNewWindow,
-                        sourceAppBundleID: req.sourceAppBundleID,
-                        extrasConfig: req.config.extras
+                        sourceAppBundleID: req.sourceAppBundleID
                     )
 
-                case .copyURL:
-                    self.launcher.copyURLToClipboard(decision.finalURL, extras: req.config.extras)
-                    self.recordDecision(decision, originalURL: req.originalURL, finalDest: .copyURL, sourceApp: req.sourceAppBundleID)
-
                 case .dismissed:
-                    self.recordDecision(decision, originalURL: req.originalURL, finalDest: .prompt, sourceApp: req.sourceAppBundleID)
+                    self.recordDecision(decision, finalDest: .prompt, sourceApp: req.sourceAppBundleID)
                 }
             }
             self.isShowingPrompt = false
@@ -636,41 +474,27 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func openAndRecord(
         decision: RouteDecision,
-        originalURL: URL,
         destination: Destination,
         openInBackground: Bool,
         forceNewWindow: Bool,
-        sourceAppBundleID: String?,
-        extrasConfig: ExtrasConfig
+        sourceAppBundleID: String?
     ) {
         launcher.open(
             url: decision.finalURL,
             in: destination,
             openInBackground: openInBackground,
-            forceNewWindow: forceNewWindow,
-            sourceAppBundleID: sourceAppBundleID,
-            extrasConfig: extrasConfig
+            forceNewWindow: forceNewWindow
         )
-        recordDecision(decision, originalURL: originalURL, finalDest: destination, sourceApp: sourceAppBundleID)
+        recordDecision(decision, finalDest: destination, sourceApp: sourceAppBundleID)
     }
 
-    private func recordDecision(
-        _ decision: RouteDecision,
-        originalURL: URL,
-        finalDest: Destination,
-        sourceApp: String?
-    ) {
-        let entry = RoutingLogEntry(
-            originalURL: originalURL.absoluteString,
-            finalURL: decision.finalURL.absoluteString,
+    private func recordDecision(_ decision: RouteDecision, finalDest: Destination, sourceApp: String?) {
+        routingLog.record(RoutingLogEntry(
+            decision: decision,
             sourceAppBundleID: sourceApp,
-            destinationKey: finalDest.idKey,
-            destinationDisplayName: browserService.displayName(for: finalDest),
-            matchedRuleName: decision.matchedRuleName,
-            trace: decision.trace,
-            elapsedMicroseconds: decision.elapsedMicroseconds
-        )
-        historyStore.record(entry, persistToHistory: configStore.config.advanced.storeHistory)
+            destination: finalDest,
+            destinationDisplayName: browserService.displayName(for: finalDest)
+        ))
     }
 
     public func addQuickDomainRule(domain: String, destination: Destination) {
@@ -684,30 +508,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         configStore.update { cfg in
             cfg.rules.insert(rule, at: 0)
         }
-        settingsController?.refreshFromConfig()
     }
 
     // MARK: - Clipboard & macOS Services
 
     public func openClipboardURL(useAlternative: Bool = false, forcePrompt: Bool = false) {
-        let pboard = NSPasteboard.general
-        var firstURL: URL?
-
-        if let objects = pboard.readObjects(forClasses: [NSURL.self], options: nil) as? [URL] {
-            firstURL = objects.first { Self.isAllowedRoutableURL($0, allowMailto: false) }
-        }
-        if firstURL == nil, let urlString = pboard.string(forType: .URL),
-           let url = URL(string: urlString.trimmingCharacters(in: .whitespacesAndNewlines)),
-           Self.isAllowedRoutableURL(url, allowMailto: false) {
-            firstURL = url
-        }
-        if firstURL == nil,
-           let raw = pboard.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !raw.isEmpty {
-            firstURL = extractURLs(from: raw).first
-        }
-
-        guard let first = firstURL else {
+        guard let first = routableURLs(from: .general).first else {
             NSSound.beep()
             return
         }
@@ -740,22 +546,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         forcePrompt: Bool,
         error: AutoreleasingUnsafeMutablePointer<NSString?>
     ) {
-        var urls: [URL] = []
-
-        // Prefer public.url objects/strings before falling back to plain text extraction.
-        if let objects = pboard.readObjects(forClasses: [NSURL.self], options: nil) as? [URL] {
-            for url in objects where Self.isAllowedRoutableURL(url, allowMailto: false) {
-                urls.append(url)
-            }
-        }
-        if urls.isEmpty, let urlString = pboard.string(forType: .URL),
-           let url = URL(string: urlString.trimmingCharacters(in: .whitespacesAndNewlines)),
-           Self.isAllowedRoutableURL(url, allowMailto: false) {
-            urls.append(url)
-        }
-        if urls.isEmpty, let text = pboard.string(forType: .string) {
-            urls = extractURLs(from: text)
-        }
+        let urls = routableURLs(from: pboard)
 
         // Deduplicate while preserving FIFO order.
         var seen = Set<URL>()
@@ -772,21 +563,35 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    /// Prefers URL objects and public.url strings before falling back to extracting links from plain text.
+    private func routableURLs(from pboard: NSPasteboard) -> [URL] {
+        let objects = pboard.readObjects(forClasses: [NSURL.self], options: nil) as? [URL] ?? []
+        let allowed = objects.filter { BrowserDiscovery.isValidLaunchURL($0) }
+        if !allowed.isEmpty {
+            return allowed
+        }
+        if let urlString = pboard.string(forType: .URL),
+           let url = URL(string: urlString.trimmingCharacters(in: .whitespacesAndNewlines)),
+           BrowserDiscovery.isValidLaunchURL(url) {
+            return [url]
+        }
+        guard let text = pboard.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines) else {
+            return []
+        }
+        return extractURLs(from: text)
+    }
+
     private func extractURLs(from text: String) -> [URL] {
         var found: [URL] = []
         if let detector = linkDetector {
             let range = NSRange(text.startIndex..., in: text)
             for match in detector.matches(in: text, options: [], range: range) {
-                if let url = match.url,
-                   let scheme = url.scheme?.lowercased(),
-                   scheme == "http" || scheme == "https" {
+                if let url = match.url, BrowserDiscovery.isValidLaunchURL(url) {
                     found.append(url)
                 }
             }
         }
-        if found.isEmpty, let direct = URL(string: text),
-           let scheme = direct.scheme?.lowercased(),
-           scheme == "http" || scheme == "https" {
+        if found.isEmpty, let direct = URL(string: text), BrowserDiscovery.isValidLaunchURL(direct) {
             found.append(direct)
         }
         return found
@@ -803,25 +608,18 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         let controller = SettingsWindowController(
             configStore: configStore,
             browserService: browserService,
-            ruleEngine: ruleEngine,
-            historyStore: historyStore,
             hotkeyManager: hotkeyManager,
             initialTab: initialTab,
             onPreviewPrompt: { [weak self] in self?.showPreviewPrompt() }
         )
         controller.onClose = { [weak self] in
-            // Explicitly drop strong reference & return freed malloc pages to macOS immediately
             self?.settingsController = nil
-            self?.browserService.clearIconCache()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                malloc_zone_pressure_relief(nil, 0)
-            }
         }
         settingsController = controller
         controller.showWindow(nil)
         NSApp.activate(ignoringOtherApps: true)
         browserService.refreshInBackground(customAppPaths: configStore.config.customAppPaths) { [weak self] in
-            self?.settingsController?.refreshFromConfig()
+            self?.settingsController?.reloadCurrentTab()
         }
     }
 
@@ -830,53 +628,32 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         enqueuePrompt(PendingPromptRequest(
             url: sampleURL,
             config: configStore.config,
-            isPreview: true,
             decision: nil,
-            originalURL: sampleURL,
             sourceAppBundleID: nil,
             openInBackground: false
         ))
     }
 
     public func showLogWindow() {
-        showLogOrHistoryWindow(mode: .log)
-    }
-
-    public func showHistoryWindow() {
-        showLogOrHistoryWindow(mode: .history)
-    }
-
-    private func showLogOrHistoryWindow(mode: LogAndHistoryWindowController.Mode) {
-        let existing: LogAndHistoryWindowController? = (mode == .log) ? logController : historyController
-        if let existing {
+        if let existing = logController {
             existing.window?.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
             return
         }
-        let ctrl = LogAndHistoryWindowController(
-            mode: mode,
-            historyStore: historyStore,
-            configStore: configStore,
-            onReopen: { [weak self] url, dest in
-                self?.routeURL(url, sourceAppBundleID: nil, forcePrompt: dest == .prompt)
+        let controller = RoutingLogWindowController(
+            routingLog: routingLog,
+            onReopen: { [weak self] url in
+                self?.routeURL(url, sourceAppBundleID: nil, forcePrompt: true)
             },
             onCreateDomainRule: { [weak self] domain, dest in
                 self?.addQuickDomainRule(domain: domain, destination: dest)
             }
         )
-        ctrl.onClose = { [weak self] in
-            if mode == .log {
-                self?.logController = nil
-            } else {
-                self?.historyController = nil
-            }
+        controller.onClose = { [weak self] in
+            self?.logController = nil
         }
-        if mode == .log {
-            logController = ctrl
-        } else {
-            historyController = ctrl
-        }
-        ctrl.showWindow(nil)
+        logController = controller
+        controller.showWindow(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
 

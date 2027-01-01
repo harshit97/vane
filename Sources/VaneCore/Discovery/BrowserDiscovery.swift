@@ -34,7 +34,7 @@ public struct BrowserProfileInfo: Codable, Hashable, Identifiable, Sendable {
         if words.count >= 2, let a = words[0].first, let b = words[1].first {
             self.initials = "\(a)\(b)".uppercased()
         } else if let firstWord = words.first {
-            self.initials = String(firstWord.prefix(2)).uppercased()
+            self.initials = String(firstWord.prefix(1)).uppercased()
         } else {
             self.initials = "?"
         }
@@ -77,23 +77,17 @@ public struct BrowserTargetItem: Hashable, Identifiable, Sendable {
     public var id: String { destination.idKey }
     public let destination: Destination
     public let displayName: String
-    public let subtitle: String?
-    public let appURL: URL?
     public let profile: BrowserProfileInfo?
     public let isPrivate: Bool
 
     public init(
         destination: Destination,
         displayName: String,
-        subtitle: String? = nil,
-        appURL: URL? = nil,
         profile: BrowserProfileInfo? = nil,
         isPrivate: Bool = false
     ) {
         self.destination = destination
         self.displayName = displayName
-        self.subtitle = subtitle
-        self.appURL = appURL
         self.profile = profile
         self.isPrivate = isPrivate
     }
@@ -295,9 +289,7 @@ public enum BrowserDiscovery {
         case .chromium:
             let localStateURL = baseDir.appendingPathComponent("Local State")
             guard let data = try? Data(contentsOf: localStateURL) else { return [] }
-            let profiles = parseChromiumLocalState(data: data, browserBundleID: bundleID, browserDataDir: baseDir)
-            // Only expose profile entries when user has 2+ profiles (or keep them available when requested)
-            return profiles
+            return parseChromiumLocalState(data: data, browserBundleID: bundleID, browserDataDir: baseDir)
         case .gecko:
             let iniURL = baseDir.appendingPathComponent("profiles.ini")
             guard let contents = try? String(contentsOf: iniURL, encoding: .utf8) else { return [] }
@@ -338,7 +330,7 @@ public enum BrowserDiscovery {
         url: URL? = nil,
         forceNewWindow: Bool = false
     ) -> [String] {
-        if let url, !isValidLaunchURL(url) {
+        if let url, !url.isFileURL, !isValidLaunchURL(url) {
             return []
         }
 
@@ -381,7 +373,7 @@ public enum BrowserDiscovery {
             // Prevent positional URL from ever being parsed as a CLI flag.
             // Note: Gecko's `-private-window` / `-new-window` expect the URL as their
             // immediate parameter (`handleFlagWithParam`), so inserting `--` breaks them;
-            // `isValidLaunchURL` already enforces http(s) and rejects leading `-`.
+            // the check above only lets through file and http(s) URLs, which never start with `-`.
             if spec?.family == .chromium || spec?.family == .opera {
                 args.append("--")
             }
@@ -399,8 +391,6 @@ public enum BrowserDiscovery {
             items.append(BrowserTargetItem(
                 destination: .browser(bundleID: browser.bundleID, profileDirectory: nil, isPrivate: false),
                 displayName: browser.name,
-                subtitle: nil,
-                appURL: browser.appURL,
                 profile: nil,
                 isPrivate: false
             ))
@@ -411,8 +401,6 @@ public enum BrowserDiscovery {
                     items.append(BrowserTargetItem(
                         destination: .browser(bundleID: browser.bundleID, profileDirectory: profile.directory, isPrivate: false),
                         displayName: "\(browser.name) (\(profile.displayName))",
-                        subtitle: profile.displayName,
-                        appURL: browser.appURL,
                         profile: profile,
                         isPrivate: false
                     ))
@@ -424,8 +412,6 @@ public enum BrowserDiscovery {
                 items.append(BrowserTargetItem(
                     destination: .browser(bundleID: browser.bundleID, profileDirectory: nil, isPrivate: true),
                     displayName: "\(browser.name) (Private)",
-                    subtitle: "Private",
-                    appURL: browser.appURL,
                     profile: nil,
                     isPrivate: true
                 ))
@@ -436,8 +422,6 @@ public enum BrowserDiscovery {
             items.append(BrowserTargetItem(
                 destination: .app(bundleID: custom.bundleID),
                 displayName: custom.name,
-                subtitle: "App",
-                appURL: custom.url,
                 profile: nil,
                 isPrivate: false
             ))

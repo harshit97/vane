@@ -6,8 +6,6 @@ public struct RouteContext: Sendable {
     public let originalURL: URL
     public let sourceAppBundleID: String?
     public let isFnPressed: Bool
-    public let isOptionPressed: Bool
-    public let isAirDrop: Bool
     public let isScreenLocked: Bool
     public let selfBundleID: String
 
@@ -15,29 +13,25 @@ public struct RouteContext: Sendable {
         originalURL: URL,
         sourceAppBundleID: String? = nil,
         isFnPressed: Bool = false,
-        isOptionPressed: Bool = false,
-        isAirDrop: Bool = false,
         isScreenLocked: Bool = false,
         selfBundleID: String = "dev.harshit.vane"
     ) {
         self.originalURL = originalURL
         self.sourceAppBundleID = sourceAppBundleID
         self.isFnPressed = isFnPressed
-        self.isOptionPressed = isOptionPressed
-        self.isAirDrop = isAirDrop
         self.isScreenLocked = isScreenLocked
         self.selfBundleID = selfBundleID
     }
 }
 
 public struct RouteDecision: Sendable {
-    public let originalURL: URL
+    public var originalURL: URL
     public let finalURL: URL
-    public let destination: Destination
-    public let matchedRuleName: String?
+    public var destination: Destination
+    public var matchedRuleName: String?
     public let openInBackground: Bool
     public let forceNewWindow: Bool
-    public let trace: [String]
+    public var trace: [String]
     public let elapsedMicroseconds: UInt64
 
     public init(
@@ -61,108 +55,9 @@ public struct RouteDecision: Sendable {
     }
 }
 
-// MARK: - Pre-compiled Regex Cache
-
-public final class RegexCache: @unchecked Sendable {
-    private final class Node {
-        let key: String
-        let value: Result<NSRegularExpression, Error>
-        var prev: Node?
-        var next: Node?
-
-        init(key: String, value: Result<NSRegularExpression, Error>) {
-            self.key = key
-            self.value = value
-        }
-    }
-
-    private let lock = NSLock()
-    private let maxCapacity: Int
-    private var map: [String: Node] = [:]
-    private var head: Node? // Most recently used
-    private var tail: Node? // Least recently used
-
-    public init(maxCapacity: Int = 512) {
-        self.maxCapacity = max(1, maxCapacity)
-    }
-
-    public func regex(for pattern: String) -> Result<NSRegularExpression, Error> {
-        lock.lock()
-        defer { lock.unlock() }
-
-        if let existing = map[pattern] {
-            moveToHead(existing)
-            return existing.value
-        }
-
-        let compiled: Result<NSRegularExpression, Error>
-        do {
-            let re = try NSRegularExpression(pattern: pattern, options: [.caseInsensitive])
-            compiled = .success(re)
-        } catch {
-            compiled = .failure(error)
-        }
-
-        let node = Node(key: pattern, value: compiled)
-        map[pattern] = node
-        insertAtHead(node)
-
-        if map.count > maxCapacity, let victim = tail {
-            removeNode(victim)
-            map.removeValue(forKey: victim.key)
-        }
-
-        return compiled
-    }
-
-    public func clear() {
-        lock.lock()
-        map.removeAll()
-        head = nil
-        tail = nil
-        lock.unlock()
-    }
-
-    private func insertAtHead(_ node: Node) {
-        node.prev = nil
-        node.next = head
-        head?.prev = node
-        head = node
-        if tail == nil {
-            tail = node
-        }
-    }
-
-    private func removeNode(_ node: Node) {
-        node.prev?.next = node.next
-        node.next?.prev = node.prev
-        if head === node {
-            head = node.next
-        }
-        if tail === node {
-            tail = node.prev
-        }
-        node.prev = nil
-        node.next = nil
-    }
-
-    private func moveToHead(_ node: Node) {
-        guard head !== node else { return }
-        removeNode(node)
-        insertAtHead(node)
-    }
-}
-
 // MARK: - Rule Engine
 
-public final class RuleEngine: @unchecked Sendable {
-    private let regexCache = RegexCache()
-    public let transformer: URLTransformer
-
-    public init(transformer: URLTransformer = URLTransformer()) {
-        self.transformer = transformer
-    }
-
+public enum RuleEngine {
     /// Strips leading scheme (`scheme://`) only when valid RFC 3986 scheme precedes `://`.
     private static func stripLeadingScheme(_ raw: String) -> String {
         guard let range = raw.range(of: "://") else { return raw }
@@ -188,19 +83,17 @@ public final class RuleEngine: @unchecked Sendable {
         return str
     }
 
-    public static func normalizedHost(_ url: URL) -> String {
-        guard let host = url.host?.lowercased() else { return "" }
-        return host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
+    private static func compileRegex(_ pattern: String) throws -> NSRegularExpression {
+        try NSRegularExpression(pattern: pattern, options: [.caseInsensitive])
     }
 
-    public func matches(matcher: URLMatcher, url: URL) -> Bool {
+    public static func matches(matcher: URLMatcher, url: URL) -> Bool {
         let rawPattern = matcher.pattern.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !rawPattern.isEmpty else { return false }
 
         switch matcher.kind {
         case .domain:
-            let host = Self.normalizedHost(url)
-            guard !host.isEmpty else { return false }
+            guard let host = url.hostWithoutWWW else { return false }
             let domains = rawPattern.split(separator: ",").map {
                 cleanDomainToken(String($0), stripWWW: true)
             }.filter { !$0.isEmpty }
@@ -222,53 +115,41 @@ public final class RuleEngine: @unchecked Sendable {
             return hosts.contains { host == $0 }
 
         case .urlPrefix:
-            let norm = Self.normalizedURLString(url).lowercased()
+            let norm = normalizedURLString(url).lowercased()
             let pref = stripSchemeAndWWW(rawPattern).lowercased()
             return norm.hasPrefix(pref)
 
         case .urlContains:
-            let norm = Self.normalizedURLString(url).lowercased()
-            let full = url.absoluteString.lowercased()
-            let needle = rawPattern.lowercased()
-            return norm.contains(needle) || full.contains(needle)
+            return url.absoluteString.lowercased().contains(rawPattern.lowercased())
 
         case .regex:
-            switch regexCache.regex(for: rawPattern) {
-            case .failure:
-                return false
-            case .success(let re):
-                // Match against normalized URL first; if pattern references scheme (http/https), also test full URL.
-                let norm = Self.normalizedURLString(url)
-                let normRange = NSRange(norm.startIndex..., in: norm)
-                if re.firstMatch(in: norm, options: [], range: normRange) != nil {
-                    return true
-                }
-                let full = url.absoluteString
-                let fullRange = NSRange(full.startIndex..., in: full)
-                return re.firstMatch(in: full, options: [], range: fullRange) != nil
+            guard let re = try? compileRegex(rawPattern) else { return false }
+            func matches(_ candidate: String) -> Bool {
+                re.firstMatch(in: candidate, range: NSRange(candidate.startIndex..., in: candidate)) != nil
             }
+            // Match against normalized URL first; if pattern references scheme (http/https), also test full URL.
+            return matches(normalizedURLString(url)) || matches(url.absoluteString)
         }
     }
 
-    public func validateRegex(_ pattern: String) -> String? {
-        switch regexCache.regex(for: pattern) {
-        case .success: return nil
-        case .failure(let error): return error.localizedDescription
+    public static func validateRegex(_ pattern: String) -> String? {
+        do {
+            _ = try compileRegex(pattern)
+            return nil
+        } catch {
+            return error.localizedDescription
         }
     }
 
-    public func matches(rule: RoutingRule, url: URL, context: RouteContext) -> Bool {
+    public static func matches(rule: RoutingRule, url: URL, context: RouteContext) -> Bool {
         guard rule.enabled else { return false }
-        if rule.airDropOnly && !context.isAirDrop {
-            return false
-        }
 
         let activeURLMatchers = rule.urlMatchers.filter {
             !$0.pattern.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         }
         let hasURLMatchers = !activeURLMatchers.isEmpty
         let hasSourceApps = !rule.sourceApps.isEmpty
-        guard hasURLMatchers || hasSourceApps || rule.airDropOnly else {
+        guard hasURLMatchers || hasSourceApps else {
             return false
         }
 
@@ -286,7 +167,7 @@ public final class RuleEngine: @unchecked Sendable {
         return true
     }
 
-    public func resolve(
+    public static func resolve(
         context: RouteContext,
         config: VaneConfig,
         installedBundleIDs: Set<String> = []
@@ -310,7 +191,7 @@ public final class RuleEngine: @unchecked Sendable {
         }
 
         // 2. Tracking parameter stripping
-        if config.extras.removeTrackingOnOpen {
+        if config.advanced.removeTrackingParameters {
             let cleaned = URLCleaner.stripTrackingParameters(workingURL)
             if cleaned != workingURL {
                 trace.append("Stripped tracking params -> \(cleaned.absoluteString)")
@@ -318,21 +199,12 @@ public final class RuleEngine: @unchecked Sendable {
             }
         }
 
-        // 3. Global pre-rule JavaScript transform
-        if config.advanced.globalTransformEnabled, !config.advanced.globalTransformScript.isEmpty {
-            let outcome = transformer.transform(
-                url: workingURL,
-                script: config.advanced.globalTransformScript,
-                sourceAppBundleID: context.sourceAppBundleID
-            )
-            if let err = outcome.errorMessage {
-                trace.append("Global JS transform error (kept previous URL): \(err)")
-            } else if outcome.changed {
-                trace.append("Global JS transform changed URL -> \(outcome.url.absoluteString)")
-                workingURL = outcome.url
-            } else {
-                trace.append("Global JS transform made no changes")
+        func applyingScreenLock(to destination: Destination, skipping promptName: String = "prompt") -> Destination {
+            guard destination == .prompt, context.isScreenLocked, config.prompt.skipWhenScreenLocked else {
+                return destination
             }
+            trace.append("Screen locked -> skipping \(promptName) to Alternative destination")
+            return config.alternativeDestination
         }
 
         // Helper to finalize with loop guard & timing
@@ -365,20 +237,6 @@ public final class RuleEngine: @unchecked Sendable {
 
         // Helper shared between beforeBuiltInApps and afterBuiltInApps
         func resolveMatchedRule(_ matched: RoutingRule, phase: String) -> RouteDecision {
-            var postURL = workingURL
-            if matched.transformEnabled && !matched.transformScript.isEmpty {
-                let outcome = transformer.transform(
-                    url: postURL,
-                    script: matched.transformScript,
-                    sourceAppBundleID: context.sourceAppBundleID
-                )
-                if let err = outcome.errorMessage {
-                    trace.append("Rule '\(matched.name)' JS transform error: \(err)")
-                } else if outcome.changed {
-                    trace.append("Rule '\(matched.name)' JS transform -> \(outcome.url.absoluteString)")
-                    postURL = outcome.url
-                }
-            }
             trace.append("Matched rule (\(phase)): '\(matched.name)' -> \(matched.destination.idKey)")
             var finalDest = matched.destination
             // Avoid sending a link straight back to the same non-browser sending app
@@ -394,26 +252,22 @@ public final class RuleEngine: @unchecked Sendable {
                     finalDest = fallback
                 }
             }
-            if finalDest == .prompt && context.isScreenLocked && config.prompt.skipWhenScreenLocked {
-                trace.append("Screen locked -> skipping prompt to Alternative destination")
-                finalDest = config.alternativeDestination
-            }
             return finalize(
-                url: postURL,
-                destination: finalDest,
+                url: workingURL,
+                destination: applyingScreenLock(to: finalDest),
                 ruleName: matched.name.isEmpty ? "Unnamed Rule" : matched.name,
                 openInBackground: matched.openInBackground,
                 forceNewWindow: matched.forceNewWindow
             )
         }
 
-        // 4. Fn key -> Alternative browser override
+        // 3. Fn key -> Alternative browser override
         if context.isFnPressed {
             trace.append("Fn key held -> Alternative destination (\(config.alternativeDestination.idKey))")
             return finalize(url: workingURL, destination: config.alternativeDestination, ruleName: "Alternative Browser (Fn)")
         }
 
-        // 5. Rules configured to run BEFORE built-in Apps
+        // 4. Rules configured to run BEFORE built-in Apps
         if let matched = matchRules(
             config.rules.filter { $0.runOrder == .beforeBuiltInApps },
             url: workingURL,
@@ -422,7 +276,7 @@ public final class RuleEngine: @unchecked Sendable {
             return resolveMatchedRule(matched, phase: "before built-in")
         }
 
-        // 6. Built-in Apps overrides
+        // 5. Built-in Apps overrides
         if !config.builtInAppOverrides.isEmpty {
             for appDef in BuiltInAppsRegistry.candidateDefinitions(for: workingURL) {
                 guard let overrideDest = config.builtInAppOverrides[appDef.id],
@@ -457,18 +311,14 @@ public final class RuleEngine: @unchecked Sendable {
                     trace.append("Matched built-in app '\(appDef.name)' -> \(targetID)")
                     return finalize(url: outURL, destination: overrideDest, ruleName: "App: \(appDef.name)")
                 } else {
-                    var finalDest = overrideDest
-                    if finalDest == .prompt && context.isScreenLocked && config.prompt.skipWhenScreenLocked {
-                        trace.append("Screen locked -> skipping built-in prompt to Alternative destination")
-                        finalDest = config.alternativeDestination
-                    }
+                    let finalDest = applyingScreenLock(to: overrideDest, skipping: "built-in prompt")
                     trace.append("Matched built-in app '\(appDef.name)' -> \(finalDest.idKey)")
                     return finalize(url: workingURL, destination: finalDest, ruleName: "App: \(appDef.name)")
                 }
             }
         }
 
-        // 8. Rules configured to run AFTER built-in Apps
+        // 6. Rules configured to run AFTER built-in Apps
         if let matched = matchRules(
             config.rules.filter { $0.runOrder == .afterBuiltInApps },
             url: workingURL,
@@ -477,28 +327,12 @@ public final class RuleEngine: @unchecked Sendable {
             return resolveMatchedRule(matched, phase: "after built-in")
         }
 
-        // 9. Force HTTPS on unmatched http:// URLs (except local addresses)
-        if config.extras.forceHTTPS {
-            let upgraded = URLCleaner.upgradeToHTTPSIfAppropriate(workingURL)
-            if upgraded != workingURL {
-                trace.append("Upgraded HTTP -> HTTPS: \(upgraded.absoluteString)")
-                workingURL = upgraded
-            }
-        }
-
-        // 10. Primary destination fallback (respecting skipWhenScreenLocked)
-        var fallbackDest = config.primaryDestination
-        if fallbackDest == .prompt && context.isScreenLocked && config.prompt.skipWhenScreenLocked {
-            trace.append("Screen locked -> skipping prompt to Alternative destination")
-            fallbackDest = config.alternativeDestination
-        } else {
-            trace.append("No rule matched -> Primary destination (\(fallbackDest.idKey))")
-        }
-
-        return finalize(url: workingURL, destination: fallbackDest, ruleName: nil)
+        // 7. Primary destination fallback (respecting skipWhenScreenLocked)
+        trace.append("No rule matched -> Primary destination (\(config.primaryDestination.idKey))")
+        return finalize(url: workingURL, destination: applyingScreenLock(to: config.primaryDestination), ruleName: nil)
     }
 
-    private func matchRules(_ rules: [RoutingRule], url: URL, context: RouteContext) -> RoutingRule? {
+    private static func matchRules(_ rules: [RoutingRule], url: URL, context: RouteContext) -> RoutingRule? {
         for rule in rules {
             if matches(rule: rule, url: url, context: context) {
                 return rule
@@ -507,8 +341,8 @@ public final class RuleEngine: @unchecked Sendable {
         return nil
     }
 
-    private func cleanDomainToken(_ raw: String, stripWWW: Bool) -> String {
-        var s = Self.stripLeadingScheme(raw.trimmingCharacters(in: .whitespacesAndNewlines)).lowercased()
+    private static func cleanDomainToken(_ raw: String, stripWWW: Bool) -> String {
+        var s = stripLeadingScheme(raw.trimmingCharacters(in: .whitespacesAndNewlines)).lowercased()
         if stripWWW && s.hasPrefix("www.") {
             s = String(s.dropFirst(4))
         }
@@ -525,8 +359,8 @@ public final class RuleEngine: @unchecked Sendable {
         return s
     }
 
-    private func stripSchemeAndWWW(_ raw: String) -> String {
-        var s = Self.stripLeadingScheme(raw)
+    private static func stripSchemeAndWWW(_ raw: String) -> String {
+        var s = stripLeadingScheme(raw)
         if s.lowercased().hasPrefix("www.") {
             s = String(s.dropFirst(4))
         }

@@ -21,7 +21,6 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
     public var onOpenClipboardPrimary: (() -> Void)?
     public var onOpenClipboardPrompt: (() -> Void)?
     public var onOpenSettings: (() -> Void)?
-    public var onOpenHistory: (() -> Void)?
     public var onOpenLog: (() -> Void)?
     public var onPreviewPrompt: (() -> Void)?
     public var onTogglePause: (() -> Void)?
@@ -40,7 +39,7 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
         pendingRemovalAfterMenuClose = false
         let cfg = configStore.config
         if cfg.showMenuBarIcon {
-            ensureStatusItem(style: cfg.menuBarIconStyle)
+            ensureStatusItem()
         } else if isMenuOpen {
             pendingRemovalAfterMenuClose = true
         } else {
@@ -52,7 +51,7 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
     public func temporarilyReveal() {
         let cfg = configStore.config
         pendingRemovalAfterMenuClose = false
-        ensureStatusItem(style: cfg.menuBarIconStyle)
+        ensureStatusItem()
         temporaryRevealTask?.cancel()
         if !cfg.showMenuBarIcon {
             temporaryRevealTask = Task { @MainActor [weak self] in
@@ -75,7 +74,7 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
         statusItem?.button?.performClick(nil)
     }
 
-    private func ensureStatusItem(style: MenuBarIconStyle) {
+    private func ensureStatusItem() {
         let item: NSStatusItem
         if let existing = statusItem {
             item = existing
@@ -85,7 +84,7 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
             statusItem = item
         }
         if let btn = item.button {
-            btn.image = Self.makeMenuBarIcon(style: style)
+            btn.image = Self.makeMenuBarIcon()
             updateStatusButtonAppearance()
         }
     }
@@ -97,72 +96,66 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
     }
 
     /// Renders a bold, high-legibility 3-part monochrome template icon for 18×18pt menu bar display.
-    public static func makeMenuBarIcon(style: MenuBarIconStyle) -> NSImage {
-        if style == .arrow {
-            let size = NSSize(width: 18, height: 18)
-            let img = NSImage(size: size, flipped: false) { rect in
-                let w = rect.width
-                let h = rect.height
-                func pt(_ x: CGFloat, _ y: CGFloat) -> NSPoint {
-                    NSPoint(x: rect.minX + x * w, y: rect.minY + y * h)
-                }
-
-                NSColor.black.setFill()
-                NSColor.black.setStroke()
-
-                // 1. Crisp upward arrowhead (optical top at y = 0.92)
-                let head = NSBezierPath()
-                head.move(to: pt(0.50, 0.92))
-                head.line(to: pt(0.32, 0.67))
-                head.line(to: pt(0.50, 0.74))
-                head.line(to: pt(0.68, 0.67))
-                head.close()
-                head.fill()
-
-                // 2. Central open ring (stopped stems keep the interior crisp at 1x & 2x)
-                let ringCenterY: CGFloat = 0.43
-                let r = w * 0.165
-                let ring = NSBezierPath(ovalIn: NSRect(
-                    x: rect.midX - r,
-                    y: rect.minY + h * ringCenterY - r,
-                    width: r * 2,
-                    height: r * 2
-                ))
-                ring.lineWidth = w * 0.115
-                ring.stroke()
-
-                // Short upper neck + lower tail stem
-                let stem = NSBezierPath()
-                stem.lineWidth = w * 0.11
-                stem.lineCapStyle = .round
-                stem.move(to: pt(0.50, 0.74))
-                stem.line(to: pt(0.50, ringCenterY + 0.175))
-                stem.move(to: pt(0.50, ringCenterY - 0.175))
-                stem.line(to: pt(0.50, 0.09))
-                stem.stroke()
-
-                // 3. Single sweeping pair of symmetric routing wings (>= 2pt negative space)
-                for sign in [-1.0 as CGFloat, 1.0 as CGFloat] {
-                    let wing = NSBezierPath()
-                    wing.lineWidth = w * 0.11
-                    wing.lineCapStyle = .round
-                    wing.move(to: pt(0.50 + sign * 0.24, 0.38))
-                    wing.curve(
-                        to: pt(0.50 + sign * 0.41, 0.61),
-                        controlPoint1: pt(0.50 + sign * 0.36, 0.38),
-                        controlPoint2: pt(0.50 + sign * 0.41, 0.49)
-                    )
-                    wing.stroke()
-                }
-                return true
+    private static func makeMenuBarIcon() -> NSImage {
+        let size = NSSize(width: 18, height: 18)
+        let img = NSImage(size: size, flipped: false) { rect in
+            let w = rect.width
+            let h = rect.height
+            func pt(_ x: CGFloat, _ y: CGFloat) -> NSPoint {
+                NSPoint(x: rect.minX + x * w, y: rect.minY + y * h)
             }
-            img.isTemplate = true
-            return img
+
+            NSColor.black.setFill()
+            NSColor.black.setStroke()
+
+            // 1. Crisp upward arrowhead (optical top at y = 0.92)
+            let head = NSBezierPath()
+            head.move(to: pt(0.50, 0.92))
+            head.line(to: pt(0.32, 0.67))
+            head.line(to: pt(0.50, 0.74))
+            head.line(to: pt(0.68, 0.67))
+            head.close()
+            head.fill()
+
+            // 2. Central open ring (stopped stems keep the interior crisp at 1x & 2x)
+            let ringCenterY: CGFloat = 0.43
+            let r = w * 0.165
+            let ring = NSBezierPath(ovalIn: NSRect(
+                x: rect.midX - r,
+                y: rect.minY + h * ringCenterY - r,
+                width: r * 2,
+                height: r * 2
+            ))
+            ring.lineWidth = w * 0.115
+            ring.stroke()
+
+            // Short upper neck + lower tail stem
+            let stem = NSBezierPath()
+            stem.lineWidth = w * 0.11
+            stem.lineCapStyle = .round
+            stem.move(to: pt(0.50, 0.74))
+            stem.line(to: pt(0.50, ringCenterY + 0.175))
+            stem.move(to: pt(0.50, ringCenterY - 0.175))
+            stem.line(to: pt(0.50, 0.09))
+            stem.stroke()
+
+            // 3. Single sweeping pair of symmetric routing wings (>= 2pt negative space)
+            for sign in [-1.0 as CGFloat, 1.0 as CGFloat] {
+                let wing = NSBezierPath()
+                wing.lineWidth = w * 0.11
+                wing.lineCapStyle = .round
+                wing.move(to: pt(0.50 + sign * 0.24, 0.38))
+                wing.curve(
+                    to: pt(0.50 + sign * 0.41, 0.61),
+                    controlPoint1: pt(0.50 + sign * 0.36, 0.38),
+                    controlPoint2: pt(0.50 + sign * 0.41, 0.49)
+                )
+                wing.stroke()
+            }
+            return true
         }
-        let symbol = NSImage(systemSymbolName: style.sfSymbolName, accessibilityDescription: "Vane")
-            ?? NSImage(size: NSSize(width: 15, height: 15))
-        symbol.isTemplate = true
-        return symbol
+        img.isTemplate = true
+        return img
     }
 
     private func removeStatusItem() {
@@ -206,13 +199,13 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
         promptItem.image = NSImage(systemSymbolName: "list.bullet", accessibilityDescription: nil)
         promptItem.state = cfg.primaryDestination == .prompt ? .on : .off
         promptItem.target = self
-        promptItem.representedObject = DestinationBox(.prompt)
+        promptItem.representedObject = Destination.prompt
         menu.addItem(promptItem)
 
         // Visible browsers/profiles/private destinations (+ Option-click alternate to launch directly)
         let targets = browserService.visibleTargets(config: cfg)
         for (idx, pair) in targets.enumerated() {
-            let name = pair.entry.customName?.isEmpty == false ? pair.entry.customName! : pair.item.displayName
+            let name = pair.item.displayName
             let icon = browserService.icon(for: pair.item.destination, size: 16, showProfileBadge: cfg.prompt.showProfileBadge)
             let keyEq = idx < 9 ? "\(idx + 1)" : ""
 
@@ -221,7 +214,7 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
             selectItem.image = icon
             selectItem.state = cfg.primaryDestination == pair.item.destination ? .on : .off
             selectItem.target = self
-            selectItem.representedObject = DestinationBox(pair.item.destination)
+            selectItem.representedObject = pair.item.destination
             menu.addItem(selectItem)
 
             // Alternate item when Option is held: launch browser directly (Option+1..9)
@@ -230,7 +223,7 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
             launchItem.isAlternate = true
             launchItem.image = icon
             launchItem.target = self
-            launchItem.representedObject = DestinationBox(pair.item.destination)
+            launchItem.representedObject = pair.item.destination
             menu.addItem(launchItem)
         }
 
@@ -247,13 +240,6 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
         clipPromptItem.keyEquivalentModifierMask = [.option]
         clipPromptItem.target = self
         menu.addItem(clipPromptItem)
-
-        // History (when enabled)
-        if cfg.advanced.storeHistory {
-            let histItem = NSMenuItem(title: "History", action: #selector(openHistoryClicked), keyEquivalent: "")
-            histItem.target = self
-            menu.addItem(histItem)
-        }
 
         // More submenu
         let moreSub = NSMenu()
@@ -289,7 +275,6 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
 
     public func menuDidClose(_ menu: NSMenu) {
         isMenuOpen = false
-        browserService.clearIconCache()
         if pendingRemovalAfterMenuClose {
             pendingRemovalAfterMenuClose = false
             if !configStore.config.showMenuBarIcon {
@@ -313,13 +298,13 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
     }
 
     @objc private func selectPrimaryItem(_ sender: NSMenuItem) {
-        guard let box = sender.representedObject as? DestinationBox else { return }
-        onSelectPrimary?(box.destination)
+        guard let destination = sender.representedObject as? Destination else { return }
+        onSelectPrimary?(destination)
     }
 
     @objc private func launchBrowserItem(_ sender: NSMenuItem) {
-        guard let box = sender.representedObject as? DestinationBox else { return }
-        onDirectLaunchBrowser?(box.destination)
+        guard let destination = sender.representedObject as? Destination else { return }
+        onDirectLaunchBrowser?(destination)
     }
 
     @objc private func openClipboardPrimaryClicked() {
@@ -328,10 +313,6 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
 
     @objc private func openClipboardPromptClicked() {
         onOpenClipboardPrompt?()
-    }
-
-    @objc private func openHistoryClicked() {
-        onOpenHistory?()
     }
 
     @objc private func openLogClicked() {
@@ -349,9 +330,4 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
     @objc private func openSettingsClicked() {
         onOpenSettings?()
     }
-}
-
-public final class DestinationBox: NSObject {
-    public let destination: Destination
-    public init(_ destination: Destination) { self.destination = destination }
 }

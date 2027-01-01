@@ -7,7 +7,6 @@ public struct BuiltInAppDefinition: Identifiable, Hashable, Sendable {
     public let matchDomains: [String]
     public let excludedPathPrefixes: [String]
     public let requiredPathPrefixes: [String]
-    public let prefersChromiumBrowser: Bool
 
     public init(
         id: String,
@@ -15,8 +14,7 @@ public struct BuiltInAppDefinition: Identifiable, Hashable, Sendable {
         candidateBundleIDs: [String],
         matchDomains: [String],
         excludedPathPrefixes: [String] = [],
-        requiredPathPrefixes: [String] = [],
-        prefersChromiumBrowser: Bool = false
+        requiredPathPrefixes: [String] = []
     ) {
         self.id = id
         self.name = name
@@ -24,14 +22,12 @@ public struct BuiltInAppDefinition: Identifiable, Hashable, Sendable {
         self.matchDomains = matchDomains
         self.excludedPathPrefixes = excludedPathPrefixes
         self.requiredPathPrefixes = requiredPathPrefixes
-        self.prefersChromiumBrowser = prefersChromiumBrowser
     }
 
     public func matches(url: URL) -> Bool {
-        guard let host = url.host?.lowercased() else { return false }
-        let normalizedHost = host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
+        guard let host = url.hostWithoutWWW else { return false }
         let hostMatched = matchDomains.contains { domain in
-            normalizedHost == domain || normalizedHost.hasSuffix("." + domain)
+            host == domain || host.hasSuffix("." + domain)
         }
         guard hostMatched else { return false }
 
@@ -48,7 +44,7 @@ public struct BuiltInAppDefinition: Identifiable, Hashable, Sendable {
 }
 
 public enum BuiltInAppsRegistry {
-    /// All 29 built-in web-to-desktop services matching full macOS browser-picker parity.
+    /// Web services that have a native desktop app.
     public static let all: [BuiltInAppDefinition] = [
         BuiltInAppDefinition(
             id: "airtable",
@@ -121,13 +117,6 @@ public enum BuiltInAppsRegistry {
             matchDomains: ["app.frontapp.com"]
         ),
         BuiltInAppDefinition(
-            id: "google-meet",
-            name: "Google Meet",
-            candidateBundleIDs: [],
-            matchDomains: ["meet.google.com"],
-            prefersChromiumBrowser: true
-        ),
-        BuiltInAppDefinition(
             id: "jitsi-meet",
             name: "Jitsi Meet",
             candidateBundleIDs: ["org.jitsi.jitsi-meet"],
@@ -173,12 +162,6 @@ public enum BuiltInAppsRegistry {
             matchDomains: ["pop.com"]
         ),
         BuiltInAppDefinition(
-            id: "reddit",
-            name: "Reddit",
-            candidateBundleIDs: [],
-            matchDomains: ["reddit.com", "old.reddit.com", "redd.it"]
-        ),
-        BuiltInAppDefinition(
             id: "slite",
             name: "Slite",
             candidateBundleIDs: ["com.slite.desktop"],
@@ -216,12 +199,6 @@ public enum BuiltInAppsRegistry {
             matchDomains: ["x.com", "twitter.com"]
         ),
         BuiltInAppDefinition(
-            id: "youtube",
-            name: "YouTube",
-            candidateBundleIDs: [],
-            matchDomains: ["youtube.com", "youtu.be", "m.youtube.com"]
-        ),
-        BuiltInAppDefinition(
             id: "zeplin",
             name: "Zeplin",
             candidateBundleIDs: ["io.zeplin.osx"],
@@ -235,15 +212,6 @@ public enum BuiltInAppsRegistry {
             requiredPathPrefixes: ["/j/", "/s/", "/my/", "/w/"]
         )
     ]
-
-    private static let byID: [String: BuiltInAppDefinition] = {
-        var map: [String: BuiltInAppDefinition] = [:]
-        map.reserveCapacity(all.count)
-        for def in all {
-            map[def.id] = def
-        }
-        return map
-    }()
 
     private static let orderByID: [String: Int] = {
         var map: [String: Int] = [:]
@@ -264,14 +232,9 @@ public enum BuiltInAppsRegistry {
         return map
     }()
 
-    public static func definition(for id: String) -> BuiltInAppDefinition? {
-        byID[id]
-    }
-
     /// Returns candidate built-in app definitions matching the URL's host suffixes, preserving registry order.
     public static func candidateDefinitions(for url: URL) -> [BuiltInAppDefinition] {
-        guard let rawHost = url.host?.lowercased(), !rawHost.isEmpty else { return [] }
-        let host = rawHost.hasPrefix("www.") ? String(rawHost.dropFirst(4)) : rawHost
+        guard let host = url.hostWithoutWWW else { return [] }
 
         var candidates: [BuiltInAppDefinition] = []
         var current = host[...]

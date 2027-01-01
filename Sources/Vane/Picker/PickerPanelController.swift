@@ -7,7 +7,6 @@ import VaneCore
 public enum PickerSelectionAction {
     case open(destination: Destination, openInBackground: Bool, forceNewWindow: Bool)
     case openAndSaveDomainRule(destination: Destination, domain: String)
-    case copyURL
     case dismissed
 }
 
@@ -15,7 +14,6 @@ public enum PickerSelectionAction {
 
 private final class FloatingPickerPanel: NSPanel {
     var onKeyDown: ((NSEvent) -> Bool)?
-    var onFlagsChanged: ((NSEvent) -> Void)?
     var onCancel: (() -> Void)?
 
     override var canBecomeKey: Bool { true }
@@ -28,11 +26,6 @@ private final class FloatingPickerPanel: NSPanel {
         super.keyDown(with: event)
     }
 
-    override func flagsChanged(with event: NSEvent) {
-        onFlagsChanged?(event)
-        super.flagsChanged(with: event)
-    }
-
     override func cancelOperation(_ sender: Any?) {
         if let onCancel {
             onCancel()
@@ -42,24 +35,82 @@ private final class FloatingPickerPanel: NSPanel {
     }
 }
 
-// MARK: - Appearance-Aware Effect View
+// MARK: - Metrics & Background
 
-private final class PickerEffectView: NSVisualEffectView {
-    override func viewDidChangeEffectiveAppearance() {
-        super.viewDidChangeEffectiveAppearance()
-        updateBorderColor()
+private enum PickerMetrics {
+    static let panelPadding: CGFloat = 8
+    static let tileVerticalPadding: CGFloat = 10
+    /// A row wider than this switches to the list.
+    static let maxRowWidth: CGFloat = 440
+    static let rowSpacing: CGFloat = 4
+    static let rowIconSize: CGFloat = 32
+    static let listIconSize: CGFloat = 26
+    static let listMinWidth: CGFloat = 228
+    /// `secondaryLabelColor` is too faint for small text on glass.
+    static let secondaryTextOpacity: CGFloat = 0.75
+}
+
+private enum PickerLayout {
+    case row(showNames: Bool)
+    case list
+
+    init(tileCount: Int, showNames: Bool) {
+        let count = CGFloat(tileCount)
+        let width = count * Self.rowTileWidth(showNames: showNames)
+            + (count - 1) * PickerMetrics.rowSpacing
+            + 2 * PickerMetrics.panelPadding
+        self = width > PickerMetrics.maxRowWidth ? .list : .row(showNames: showNames)
     }
 
-    override func updateLayer() {
-        super.updateLayer()
-        updateBorderColor()
-    }
+    /// Fixed so that long names never widen the row.
+    static func rowTileWidth(showNames: Bool) -> CGFloat { showNames ? 76 : 56 }
 
-    func updateBorderColor() {
-        effectiveAppearance.performAsCurrentDrawingAppearance {
-            layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.35).cgColor
+    var iconSize: CGFloat {
+        switch self {
+        case .row: return PickerMetrics.rowIconSize
+        case .list: return PickerMetrics.listIconSize
         }
     }
+
+    var tileRadius: CGFloat {
+        switch self {
+        case .row: return 16
+        case .list: return 12
+        }
+    }
+
+    var panelRadius: CGFloat { tileRadius + PickerMetrics.panelPadding }
+}
+
+private func makePickerBackground(containing content: NSView, cornerRadius radius: CGFloat) -> NSView {
+    if #available(macOS 26.0, *) {
+        let glass = NSGlassEffectView()
+        glass.cornerRadius = radius
+        glass.contentView = content
+        return glass
+    }
+
+    let effect = NSVisualEffectView()
+    effect.material = .popover
+    effect.state = .active
+    // Rounding the layer leaves the blur square behind the corners; only a mask image clips it.
+    let mask = NSImage(size: NSSize(width: radius * 2 + 1, height: radius * 2 + 1), flipped: false) { rect in
+        NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius).fill()
+        return true
+    }
+    mask.capInsets = NSEdgeInsets(top: radius, left: radius, bottom: radius, right: radius)
+    mask.resizingMode = .stretch
+    effect.maskImage = mask
+
+    content.translatesAutoresizingMaskIntoConstraints = false
+    effect.addSubview(content)
+    NSLayoutConstraint.activate([
+        content.topAnchor.constraint(equalTo: effect.topAnchor),
+        content.bottomAnchor.constraint(equalTo: effect.bottomAnchor),
+        content.leadingAnchor.constraint(equalTo: effect.leadingAnchor),
+        content.trailingAnchor.constraint(equalTo: effect.trailingAnchor)
+    ])
+    return effect
 }
 
 // MARK: - Individual Browser Tile View
@@ -71,10 +122,9 @@ private final class BrowserTileView: NSView {
     let shortcutLabel: String
     let displayName: String
 
-    private let shortcutField = NSTextField(labelWithString: "")
-    private let highlightBox = NSBox()
-    private let iconView = NSImageView()
-    private let nameField = NSTextField(labelWithString: "")
+    private let layout: PickerLayout
+    private let nameField: NSTextField
+    private let shortcutField: NSTextField
     private var trackingAreaRef: NSTrackingArea?
     private var mouseDownInside = false
 
@@ -83,7 +133,14 @@ private final class BrowserTileView: NSView {
     var onContextMenu: ((Int, NSView, NSEvent) -> Void)?
 
     var isSelected: Bool = false {
-        didSet { updateHighlight() }
+        didSet {
+            needsDisplay = true
+            if case .list = layout {
+                let color: NSColor = isSelected ? .alternateSelectedControlTextColor : .labelColor
+                nameField.textColor = color
+                shortcutField.textColor = color
+            }
+        }
     }
 
     init(
@@ -91,8 +148,7 @@ private final class BrowserTileView: NSView {
         entry: ShownBrowserEntry,
         item: BrowserTargetItem,
         icon: NSImage,
-        iconSize: CGFloat,
-        showName: Bool,
+        layout: PickerLayout,
         shortcutLabel: String,
         isPreview: Bool
     ) {
@@ -100,7 +156,10 @@ private final class BrowserTileView: NSView {
         self.entry = entry
         self.item = item
         self.shortcutLabel = shortcutLabel
-        self.displayName = entry.customName?.isEmpty == false ? entry.customName! : item.displayName
+        self.displayName = item.displayName
+        self.layout = layout
+        self.nameField = NSTextField(labelWithString: item.displayName)
+        self.shortcutField = NSTextField(labelWithString: shortcutLabel)
         super.init(frame: .zero)
 
         translatesAutoresizingMaskIntoConstraints = false
@@ -114,82 +173,98 @@ private final class BrowserTileView: NSView {
             : "Hold Shift for private window, Command to always open this domain here, or Control to open in background."
         setAccessibilityHelp("Press Return or click to open link in \(displayName). \(helpSuffix)")
 
-        shortcutField.stringValue = shortcutLabel
-        shortcutField.font = NSFont.monospacedSystemFont(ofSize: 11, weight: .medium)
-        shortcutField.textColor = .secondaryLabelColor
-        shortcutField.alignment = .center
-        shortcutField.translatesAutoresizingMaskIntoConstraints = false
+        layer?.cornerRadius = layout.tileRadius
+        layer?.cornerCurve = .continuous
 
-        let boxPad: CGFloat = 5
-        let boxSize = iconSize + boxPad * 2
-
-        highlightBox.boxType = .custom
-        highlightBox.borderWidth = 1
-        highlightBox.borderColor = .clear
-        highlightBox.cornerRadius = max(12, iconSize * 0.28)
-        highlightBox.contentViewMargins = .zero
-        highlightBox.fillColor = .clear
-        highlightBox.wantsLayer = true
-        highlightBox.layer?.cornerCurve = .continuous
-        highlightBox.translatesAutoresizingMaskIntoConstraints = false
-
-        iconView.image = icon
+        let iconView = NSImageView(image: icon)
         iconView.imageScaling = .scaleProportionallyUpOrDown
-        iconView.translatesAutoresizingMaskIntoConstraints = false
+        nameField.lineBreakMode = .byTruncatingTail
+        shortcutField.alphaValue = PickerMetrics.secondaryTextOpacity
+        shortcutField.setContentCompressionResistancePriority(.required, for: .horizontal)
+        shortcutField.isHidden = shortcutLabel.isEmpty
 
-        let boxContent = highlightBox.contentView ?? highlightBox
-        boxContent.addSubview(iconView)
-        addSubview(shortcutField)
-        addSubview(highlightBox)
+        let content = NSStackView(views: [iconView])
+        content.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(content)
 
-        let tileWidth = max(boxSize + 4, showName ? max(boxSize + 10, 68) : boxSize + 4)
+        switch layout {
+        case .row(let showNames):
+            let tileWidth = PickerLayout.rowTileWidth(showNames: showNames)
+            shortcutField.font = .monospacedDigitSystemFont(ofSize: 10, weight: .medium)
+            content.orientation = .vertical
+            content.spacing = 6
+            if showNames {
+                // The icon already shows which browser it is, so spend the narrow label on what differs.
+                nameField.stringValue = item.profile?.displayName ?? (item.isPrivate ? "Private" : displayName)
+                nameField.font = .systemFont(ofSize: 11, weight: .medium)
+                nameField.alignment = .center
+                nameField.maximumNumberOfLines = 2
+                nameField.lineBreakMode = .byWordWrapping
+                nameField.cell?.truncatesLastVisibleLine = true
+                nameField.preferredMaxLayoutWidth = tileWidth - 12
+                content.addArrangedSubview(nameField)
 
-        var constraints: [NSLayoutConstraint] = [
-            widthAnchor.constraint(equalToConstant: tileWidth),
-
-            shortcutField.topAnchor.constraint(equalTo: topAnchor, constant: 2),
-            shortcutField.centerXAnchor.constraint(equalTo: centerXAnchor),
-            shortcutField.heightAnchor.constraint(equalToConstant: 14),
-
-            highlightBox.topAnchor.constraint(equalTo: shortcutField.bottomAnchor, constant: 2),
-            highlightBox.centerXAnchor.constraint(equalTo: centerXAnchor),
-            highlightBox.widthAnchor.constraint(equalToConstant: boxSize),
-            highlightBox.heightAnchor.constraint(equalToConstant: boxSize),
-
-            iconView.centerXAnchor.constraint(equalTo: boxContent.centerXAnchor),
-            iconView.centerYAnchor.constraint(equalTo: boxContent.centerYAnchor),
-            iconView.widthAnchor.constraint(equalToConstant: iconSize),
-            iconView.heightAnchor.constraint(equalToConstant: iconSize)
-        ]
-
-        if showName {
-            nameField.stringValue = displayName
-            nameField.font = NSFont.systemFont(ofSize: 10.5, weight: .regular)
-            nameField.textColor = .labelColor
-            nameField.alignment = .center
-            nameField.lineBreakMode = .byTruncatingTail
-            nameField.maximumNumberOfLines = 1
-            nameField.translatesAutoresizingMaskIntoConstraints = false
-            addSubview(nameField)
-            constraints.append(contentsOf: [
-                nameField.topAnchor.constraint(equalTo: highlightBox.bottomAnchor, constant: 3),
-                nameField.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 2),
-                nameField.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -2),
-                nameField.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -2)
+                shortcutField.translatesAutoresizingMaskIntoConstraints = false
+                addSubview(shortcutField)
+                NSLayoutConstraint.activate([
+                    shortcutField.topAnchor.constraint(equalTo: topAnchor, constant: 6),
+                    shortcutField.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 9)
+                ])
+            } else {
+                content.addArrangedSubview(shortcutField)
+            }
+            let hugsContent = content.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -PickerMetrics.tileVerticalPadding)
+            hugsContent.priority = .defaultHigh
+            NSLayoutConstraint.activate([
+                widthAnchor.constraint(equalToConstant: tileWidth),
+                content.topAnchor.constraint(equalTo: topAnchor, constant: PickerMetrics.tileVerticalPadding),
+                content.bottomAnchor.constraint(lessThanOrEqualTo: bottomAnchor, constant: -PickerMetrics.tileVerticalPadding),
+                hugsContent,
+                content.centerXAnchor.constraint(equalTo: centerXAnchor),
+                content.widthAnchor.constraint(lessThanOrEqualToConstant: tileWidth - 12)
             ])
-        } else {
-            constraints.append(highlightBox.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -2))
+
+        case .list:
+            nameField.font = .systemFont(ofSize: 13, weight: .medium)
+            nameField.setContentHuggingPriority(.defaultLow - 1, for: .horizontal)
+            shortcutField.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+
+            content.addArrangedSubview(nameField)
+            content.addArrangedSubview(shortcutField)
+            content.spacing = 9
+            NSLayoutConstraint.activate([
+                nameField.widthAnchor.constraint(lessThanOrEqualToConstant: 260),
+                content.topAnchor.constraint(equalTo: topAnchor, constant: 6),
+                content.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -6),
+                content.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
+                content.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12)
+            ])
         }
 
-        NSLayoutConstraint.activate(constraints)
-        updateHighlight()
+        NSLayoutConstraint.activate([
+            iconView.widthAnchor.constraint(equalToConstant: layout.iconSize),
+            iconView.heightAnchor.constraint(equalToConstant: layout.iconSize)
+        ])
     }
 
     required init?(coder: NSCoder) { nil }
 
-    override func viewDidChangeEffectiveAppearance() {
-        super.viewDidChangeEffectiveAppearance()
-        updateHighlight()
+    override var wantsUpdateLayer: Bool { true }
+
+    override func updateLayer() {
+        let highlight: NSColor
+        switch layout {
+        case .row: highlight = .labelColor.withAlphaComponent(0.1)
+        case .list: highlight = .controlAccentColor
+        }
+        layer?.backgroundColor = isSelected ? highlight.cgColor : nil
+        let needsOutline = isSelected && NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+        layer?.borderWidth = needsOutline ? 2 : 0
+        if case .list = layout {
+            layer?.borderColor = NSColor.labelColor.cgColor
+        } else {
+            layer?.borderColor = NSColor.controlAccentColor.cgColor
+        }
     }
 
     override func updateTrackingAreas() {
@@ -238,20 +313,6 @@ private final class BrowserTileView: NSView {
         onHover?(index)
         onContextMenu?(index, self, event)
     }
-
-    private func updateHighlight() {
-        effectiveAppearance.performAsCurrentDrawingAppearance {
-            if isSelected {
-                highlightBox.fillColor = NSColor.controlAccentColor.withAlphaComponent(0.22)
-                highlightBox.borderColor = NSColor.controlAccentColor.withAlphaComponent(0.48)
-                shortcutField.textColor = .labelColor
-            } else {
-                highlightBox.fillColor = .clear
-                highlightBox.borderColor = .clear
-                shortcutField.textColor = .secondaryLabelColor
-            }
-        }
-    }
 }
 
 // MARK: - Picker Panel Controller
@@ -259,7 +320,6 @@ private final class BrowserTileView: NSView {
 @MainActor
 public final class PickerPanelController: NSObject {
     private static let screenPadding: CGFloat = 12
-    private static let horizontalContentPadding: CGFloat = 20
 
     private let browserService: BrowserService
     private var panel: FloatingPickerPanel?
@@ -270,15 +330,10 @@ public final class PickerPanelController: NSObject {
     private var completion: ((PickerSelectionAction) -> Void)?
     private var globalClickMonitor: Any?
     private var resignObservers: [NSObjectProtocol] = []
-    private var altActionBar: NSStackView?
-    private var qrPopover: NSPopover?
-    private var activeSharePicker: NSSharingServicePicker?
     private var shownAtTimestamp: TimeInterval = 0
     private var isPreview: Bool = false
     private var isMenuTracking: Bool = false
     private var previousApp: NSRunningApplication?
-    private var maxPanelWidth: CGFloat = 1400
-    private var basePanelSize: NSSize = .zero
 
     public init(browserService: BrowserService) {
         self.browserService = browserService
@@ -309,15 +364,10 @@ public final class PickerPanelController: NSObject {
         self.shownAtTimestamp = ProcessInfo.processInfo.systemUptime
 
         let targets = browserService.visibleTargets(config: config)
-        let iconSize = CGFloat(config.prompt.iconSize.iconPoints)
-        let showNames = config.prompt.showBrowserNames
-        let showURL = config.prompt.showURL
-        let showProfileBadge = config.prompt.showProfileBadge
 
         let cursor = NSEvent.mouseLocation
         let screen = Self.screenContainingOrNearest(to: cursor)
         let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-        maxPanelWidth = max(180, floor(visible.width - 2 * Self.screenPadding))
 
         // Build compact translucent panel
         let panel = FloatingPickerPanel(
@@ -333,181 +383,26 @@ public final class PickerPanelController: NSObject {
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]
         panel.hidesOnDeactivate = false
 
-        let effectView = PickerEffectView()
-        effectView.material = .popover
-        effectView.blendingMode = .behindWindow
-        effectView.state = .active
-        effectView.wantsLayer = true
-        effectView.layer?.cornerRadius = 18
-        effectView.layer?.cornerCurve = .continuous
-        effectView.layer?.masksToBounds = true
-        effectView.layer?.borderWidth = 0.75
-        effectView.updateBorderColor()
-        effectView.translatesAutoresizingMaskIntoConstraints = false
-
-        let rootStack = NSStackView()
-        rootStack.orientation = .vertical
-        rootStack.alignment = .centerX
-        rootStack.spacing = 6
-        rootStack.translatesAutoresizingMaskIntoConstraints = false
-
-        // Browser icons row + trailing More button
-        let rowStack = NSStackView()
-        rowStack.orientation = .horizontal
-        rowStack.alignment = .centerY
-        rowStack.spacing = 4
-        rowStack.translatesAutoresizingMaskIntoConstraints = false
-
-        tiles = []
-        for (idx, pair) in targets.enumerated() {
-            let keyLabel: String
-            if let custom = pair.entry.shortcutKey?.trimmingCharacters(in: .whitespacesAndNewlines), !custom.isEmpty {
-                keyLabel = String(custom.prefix(1)).lowercased()
-            } else if idx < 9 {
-                keyLabel = "\(idx + 1)"
-            } else {
-                keyLabel = ""
-            }
-
-            let icon = browserService.icon(
-                for: pair.item.destination,
-                size: iconSize,
-                showProfileBadge: showProfileBadge
-            )
-            let tile = BrowserTileView(
-                index: idx,
-                entry: pair.entry,
-                item: pair.item,
-                icon: icon,
-                iconSize: iconSize,
-                showName: showNames,
-                shortcutLabel: keyLabel,
-                isPreview: isPreview
-            )
-            tile.isSelected = (idx == 0)
-            tile.onHover = { [weak self] hovered in
-                self?.select(index: hovered, announce: false)
-            }
-            tile.onSelect = { [weak self] clicked, mods in
-                self?.activate(index: clicked, modifiers: mods)
-            }
-            tile.onContextMenu = { [weak self] idx, view, event in
-                self?.showTileContextMenu(index: idx, in: view, event: event)
-            }
-            tiles.append(tile)
-            rowStack.addArrangedSubview(tile)
+        let layout = PickerLayout(tileCount: targets.count, showNames: config.prompt.showBrowserNames)
+        tiles = makeTiles(for: targets, layout: layout)
+        let shownURL = config.prompt.showURL ? url : nil
+        let content: NSView
+        switch layout {
+        case .row: content = makeRowContent(url: shownURL)
+        case .list: content = makeListContent(url: shownURL, maxHeight: visible.height - 2 * Self.screenPadding)
         }
+        tiles.first?.isSelected = true
 
-        // Trailing More (...) button optically aligned with the browser icon centerline
-        let moreButton = NSButton()
-        moreButton.bezelStyle = .regularSquare
-        moreButton.isBordered = false
-        moreButton.image = NSImage(systemSymbolName: "ellipsis", accessibilityDescription: "More")?
-            .withSymbolConfiguration(.init(pointSize: max(14, iconSize * 0.34), weight: .semibold))
-        moreButton.contentTintColor = .secondaryLabelColor
-        moreButton.target = self
-        moreButton.action = #selector(moreButtonClicked(_:))
-        moreButton.toolTip = "Copy, QR Code, or Share"
-        moreButton.translatesAutoresizingMaskIntoConstraints = false
-
-        let boxSize = iconSize + 10
-        let moreContainer = NSView()
-        moreContainer.translatesAutoresizingMaskIntoConstraints = false
-        moreContainer.addSubview(moreButton)
-        let moreWidth = max(26, iconSize * 0.62)
-        let bottomOffset: CGFloat = showNames ? 18 : 2
-        NSLayoutConstraint.activate([
-            moreContainer.widthAnchor.constraint(equalToConstant: moreWidth),
-            moreButton.topAnchor.constraint(equalTo: moreContainer.topAnchor, constant: 18),
-            moreButton.bottomAnchor.constraint(equalTo: moreContainer.bottomAnchor, constant: -bottomOffset),
-            moreButton.centerXAnchor.constraint(equalTo: moreContainer.centerXAnchor),
-            moreButton.widthAnchor.constraint(equalToConstant: moreWidth),
-            moreButton.heightAnchor.constraint(equalToConstant: boxSize)
-        ])
-        rowStack.addArrangedSubview(moreContainer)
-
-        // Wrap row in a horizontal scroll view only if it would exceed the screen width.
-        rowStack.layoutSubtreeIfNeeded()
-        let naturalRowWidth = ceil(rowStack.fittingSize.width)
-        let maxRowWidth = max(140, maxPanelWidth - Self.horizontalContentPadding)
-        if naturalRowWidth > maxRowWidth {
-            let rowScroll = NSScrollView()
-            rowScroll.documentView = rowStack
-            rowScroll.drawsBackground = false
-            rowScroll.hasHorizontalScroller = true
-            rowScroll.hasVerticalScroller = false
-            rowScroll.autohidesScrollers = true
-            rowScroll.translatesAutoresizingMaskIntoConstraints = false
-            let rowHeight = ceil(rowStack.fittingSize.height)
-            NSLayoutConstraint.activate([
-                rowStack.topAnchor.constraint(equalTo: rowScroll.contentView.topAnchor),
-                rowStack.leadingAnchor.constraint(equalTo: rowScroll.contentView.leadingAnchor),
-                rowStack.heightAnchor.constraint(equalToConstant: rowHeight),
-                rowStack.widthAnchor.constraint(equalToConstant: naturalRowWidth),
-                rowScroll.widthAnchor.constraint(equalToConstant: maxRowWidth),
-                rowScroll.heightAnchor.constraint(equalToConstant: rowHeight + 4)
-            ])
-            rootStack.addArrangedSubview(rowScroll)
-        } else {
-            rootStack.addArrangedSubview(rowStack)
-        }
-
-        // Optional URL preview line
-        if showURL {
-            let urlLabel = NSTextField(labelWithString: Self.compactURLDisplay(url))
-            urlLabel.font = NSFont.systemFont(ofSize: 11, weight: .regular)
-            urlLabel.textColor = .secondaryLabelColor
-            urlLabel.lineBreakMode = .byTruncatingMiddle
-            urlLabel.maximumNumberOfLines = 1
-            urlLabel.toolTip = url.absoluteString
-            urlLabel.translatesAutoresizingMaskIntoConstraints = false
-            urlLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-            rootStack.addArrangedSubview(urlLabel)
-            NSLayoutConstraint.activate([
-                urlLabel.widthAnchor.constraint(lessThanOrEqualToConstant: min(360, maxRowWidth))
-            ])
-        }
-
-        // Option-held quick Copy / QR bar (hidden by default)
-        let altBar = NSStackView()
-        altBar.orientation = .horizontal
-        altBar.spacing = 8
-        altBar.isHidden = true
-        altBar.translatesAutoresizingMaskIntoConstraints = false
-
-        let copyBtn = NSButton(title: "Copy URL", target: self, action: #selector(copyClicked))
-        copyBtn.bezelStyle = .rounded
-        copyBtn.controlSize = .small
-        let qrBtn = NSButton(title: "QR Code", target: self, action: #selector(qrCodeClicked))
-        qrBtn.bezelStyle = .rounded
-        qrBtn.controlSize = .small
-        altBar.addArrangedSubview(copyBtn)
-        altBar.addArrangedSubview(qrBtn)
-        self.altActionBar = altBar
-        rootStack.addArrangedSubview(altBar)
-
-        effectView.addSubview(rootStack)
-        panel.contentView = effectView
-
-        NSLayoutConstraint.activate([
-            rootStack.topAnchor.constraint(equalTo: effectView.topAnchor, constant: 8),
-            rootStack.bottomAnchor.constraint(equalTo: effectView.bottomAnchor, constant: -8),
-            rootStack.leadingAnchor.constraint(equalTo: effectView.leadingAnchor, constant: 10),
-            rootStack.trailingAnchor.constraint(equalTo: effectView.trailingAnchor, constant: -10)
-        ])
-
-        effectView.layoutSubtreeIfNeeded()
-        let fitting = effectView.fittingSize
-        let panelSize = NSSize(width: min(ceil(fitting.width), maxPanelWidth), height: ceil(fitting.height))
-        self.basePanelSize = panelSize
+        panel.contentView = makePickerBackground(containing: content, cornerRadius: layout.panelRadius)
+        content.layoutSubtreeIfNeeded()
+        if let first = tiles.first { first.scrollToVisible(first.bounds) }
+        let fitting = content.fittingSize
+        let panelSize = NSSize(width: ceil(fitting.width), height: ceil(fitting.height))
         let frame = positionedFrame(size: panelSize, near: cursor, on: visible)
         panel.setFrame(frame, display: true)
 
         panel.onKeyDown = { [weak self] event in
             self?.handleKeyDown(event) ?? false
-        }
-        panel.onFlagsChanged = { [weak self] event in
-            self?.handleFlagsChanged(event)
         }
         panel.onCancel = { [weak self] in
             self?.dismiss(notify: true, restoreFocus: true)
@@ -525,24 +420,146 @@ public final class PickerPanelController: NSObject {
         installDismissMonitors(for: panel)
     }
 
+    // MARK: - Content
+
+    private func makeTiles(
+        for targets: [(entry: ShownBrowserEntry, item: BrowserTargetItem)],
+        layout: PickerLayout
+    ) -> [BrowserTileView] {
+        targets.enumerated().map { idx, pair in
+            let keyLabel: String
+            if let custom = pair.entry.shortcutKey?.trimmingCharacters(in: .whitespacesAndNewlines), !custom.isEmpty {
+                keyLabel = String(custom.prefix(1)).lowercased()
+            } else if idx < 9 {
+                keyLabel = "\(idx + 1)"
+            } else {
+                keyLabel = ""
+            }
+
+            let tile = BrowserTileView(
+                index: idx,
+                entry: pair.entry,
+                item: pair.item,
+                icon: browserService.icon(
+                    for: pair.item.destination,
+                    size: layout.iconSize,
+                    showProfileBadge: currentConfig.prompt.showProfileBadge
+                ),
+                layout: layout,
+                shortcutLabel: keyLabel,
+                isPreview: isPreview
+            )
+            tile.onHover = { [weak self] hovered in
+                self?.select(index: hovered, announce: false)
+            }
+            tile.onSelect = { [weak self] clicked, mods in
+                self?.activate(index: clicked, modifiers: mods)
+            }
+            tile.onContextMenu = { [weak self] idx, view, event in
+                self?.showTileContextMenu(index: idx, in: view, event: event)
+            }
+            return tile
+        }
+    }
+
+    private func makeRowContent(url: URL?) -> NSView {
+        let row = NSStackView(views: tiles)
+        row.spacing = PickerMetrics.rowSpacing
+        if let first = tiles.first {
+            NSLayoutConstraint.activate(tiles.dropFirst().map { $0.heightAnchor.constraint(equalTo: first.heightAnchor) })
+        }
+        let stack = NSStackView(views: [row])
+        stack.orientation = .vertical
+        stack.spacing = 6
+
+        if let url {
+            let urlLabel = NSTextField(labelWithString: Self.compactURLDisplay(url))
+            urlLabel.font = .systemFont(ofSize: 11)
+            urlLabel.alphaValue = PickerMetrics.secondaryTextOpacity
+            urlLabel.lineBreakMode = .byTruncatingMiddle
+            urlLabel.toolTip = url.absoluteString
+            urlLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            urlLabel.widthAnchor.constraint(lessThanOrEqualToConstant: 360).isActive = true
+            stack.addArrangedSubview(urlLabel)
+        }
+        return Self.padded(stack, bottom: url == nil ? 0 : 4)
+    }
+
+    private func makeListContent(url: URL?, maxHeight: CGFloat) -> NSView {
+        let list = NSStackView(views: tiles)
+        list.orientation = .vertical
+        list.spacing = 2
+        list.translatesAutoresizingMaskIntoConstraints = false
+        var constraints = tiles.map { $0.widthAnchor.constraint(equalTo: list.widthAnchor) }
+        constraints.append(list.widthAnchor.constraint(greaterThanOrEqualToConstant: PickerMetrics.listMinWidth))
+
+        var header: NSStackView?
+        if let url {
+            let link = NSTextField(labelWithAttributedString: Self.attributedURLDisplay(url))
+            link.alphaValue = PickerMetrics.secondaryTextOpacity
+            link.lineBreakMode = .byTruncatingTail
+            link.toolTip = url.absoluteString
+            link.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            link.setContentHuggingPriority(.defaultLow - 1, for: .horizontal)
+            header = NSStackView(views: [link])
+            header?.edgeInsets = NSEdgeInsets(top: 4, left: 10, bottom: 4, right: 10)
+        }
+
+        var body: NSView = list
+        let listSize = list.fittingSize
+        let headerHeight = header.map { $0.fittingSize.height + list.spacing } ?? 0
+        let maxListHeight = maxHeight - headerHeight - 2 * PickerMetrics.panelPadding
+        if listSize.height > maxListHeight {
+            let scroll = NSScrollView()
+            scroll.drawsBackground = false
+            scroll.hasVerticalScroller = true
+            scroll.documentView = list
+            constraints += [
+                list.leadingAnchor.constraint(equalTo: scroll.contentView.leadingAnchor),
+                list.trailingAnchor.constraint(equalTo: scroll.contentView.trailingAnchor),
+                list.topAnchor.constraint(equalTo: scroll.contentView.topAnchor),
+                scroll.widthAnchor.constraint(equalToConstant: max(listSize.width, PickerMetrics.listMinWidth)),
+                scroll.heightAnchor.constraint(equalToConstant: floor(maxListHeight))
+            ]
+            body = scroll
+        }
+
+        let stack = NSStackView(views: [header, body].compactMap { $0 })
+        stack.orientation = .vertical
+        stack.spacing = list.spacing
+        if let header {
+            constraints.append(header.widthAnchor.constraint(equalTo: body.widthAnchor))
+        }
+        NSLayoutConstraint.activate(constraints)
+        return Self.padded(stack)
+    }
+
+    private static func padded(_ view: NSView, bottom extraBottom: CGFloat = 0) -> NSView {
+        let pad = PickerMetrics.panelPadding
+        let container = NSView()
+        view.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(view)
+        NSLayoutConstraint.activate([
+            view.topAnchor.constraint(equalTo: container.topAnchor, constant: pad),
+            view.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -(pad + extraBottom)),
+            view.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: pad),
+            view.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -pad)
+        ])
+        return container
+    }
+
     public func dismiss(notify: Bool = true, restoreFocus: Bool = false) {
-        qrPopover?.close()
-        qrPopover = nil
-        activeSharePicker = nil
         removeDismissMonitors()
         panel?.orderOut(nil)
         panel = nil
         tiles.removeAll()
-        altActionBar = nil
         isMenuTracking = false
-        basePanelSize = .zero
 
         let appToRestore = previousApp
         previousApp = nil
 
         let cb = completion
         completion = nil
-        browserService.clearIconCache()
 
         if restoreFocus, let appToRestore, !appToRestore.isTerminated {
             appToRestore.activate()
@@ -550,6 +567,12 @@ public final class PickerPanelController: NSObject {
         if notify {
             cb?(.dismissed)
         }
+    }
+
+    private func finish(_ action: PickerSelectionAction, restoreFocus: Bool) {
+        let cb = completion
+        dismiss(notify: false, restoreFocus: restoreFocus)
+        cb?(action)
     }
 
     // MARK: - Positioning (Multi-Monitor Clamped)
@@ -608,6 +631,7 @@ public final class PickerPanelController: NSObject {
         for (i, tile) in tiles.enumerated() {
             tile.isSelected = (i == clamped)
         }
+        tiles[clamped].scrollToVisible(tiles[clamped].bounds)
         if announce && changed && NSWorkspace.shared.isVoiceOverEnabled {
             let name = tiles[clamped].displayName
             NSAccessibility.post(
@@ -627,10 +651,8 @@ public final class PickerPanelController: NSObject {
         var dest = tile.item.destination
 
         // Cmd+Click -> save domain rule and open (disabled in preview mode)
-        if !isPreview, modifiers.contains(.command), let domain = Self.normalizedDomain(from: url) {
-            let cb = completion
-            dismiss(notify: false, restoreFocus: false)
-            cb?(.openAndSaveDomainRule(destination: dest, domain: domain))
+        if !isPreview, modifiers.contains(.command), let domain = url.hostWithoutWWW {
+            finish(.openAndSaveDomainRule(destination: dest, domain: domain), restoreFocus: false)
             return
         }
 
@@ -640,9 +662,7 @@ public final class PickerPanelController: NSObject {
         }
 
         let inBackground = modifiers.contains(.control)
-        let cb = completion
-        dismiss(notify: false, restoreFocus: inBackground)
-        cb?(.open(destination: dest, openInBackground: inBackground, forceNewWindow: false))
+        finish(.open(destination: dest, openInBackground: inBackground, forceNewWindow: false), restoreFocus: inBackground)
     }
 
     private func handleKeyDown(_ event: NSEvent) -> Bool {
@@ -654,18 +674,12 @@ public final class PickerPanelController: NSObject {
             return true
         }
 
-        // Cmd+C -> copy URL
-        if mods.contains(.command), event.charactersIgnoringModifiers?.lowercased() == "c" {
-            copyClicked()
-            return true
-        }
-
-        // Left / Right arrow keys
-        if event.keyCode == 123 { // Left
+        // Arrow keys
+        if event.keyCode == 123 || event.keyCode == 126 { // Left, Up
             select(index: selectedIndex - 1, announce: true)
             return true
         }
-        if event.keyCode == 124 { // Right
+        if event.keyCode == 124 || event.keyCode == 125 { // Right, Down
             select(index: selectedIndex + 1, announce: true)
             return true
         }
@@ -715,44 +729,7 @@ public final class PickerPanelController: NSObject {
         return false
     }
 
-    private func handleFlagsChanged(_ event: NSEvent) {
-        let optHeld = event.modifierFlags.contains(.option)
-        guard let bar = altActionBar, bar.isHidden == optHeld else { return }
-        bar.isHidden = !optHeld
-        guard let panel, let content = panel.contentView else { return }
-
-        content.layoutSubtreeIfNeeded()
-        let fitting = content.fittingSize
-        let currentFrame = panel.frame
-        let center = NSPoint(x: currentFrame.midX, y: currentFrame.midY)
-        let visible = Self.screenContainingOrNearest(to: center)?.visibleFrame
-            ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-        let maxWidth = max(180, floor(visible.width - 2 * Self.screenPadding))
-
-        let newSize: NSSize
-        if optHeld {
-            newSize = NSSize(
-                width: min(ceil(fitting.width), maxWidth),
-                height: ceil(fitting.height)
-            )
-        } else {
-            newSize = NSSize(
-                width: min(max(basePanelSize.width, ceil(fitting.width)), maxWidth),
-                height: ceil(fitting.height)
-            )
-        }
-
-        let desiredFrame = NSRect(
-            x: currentFrame.midX - newSize.width / 2,
-            y: currentFrame.maxY - newSize.height,
-            width: newSize.width,
-            height: newSize.height
-        )
-        panel.setFrame(clampedFrame(desiredFrame, in: visible), display: true)
-        panel.invalidateShadow()
-    }
-
-    // MARK: - Context Menu & More Menu
+    // MARK: - Context Menu
 
     private func showTileContextMenu(index: Int, in view: NSView, event: NSEvent) {
         guard index >= 0 && index < tiles.count, let url = currentURL else { return }
@@ -772,7 +749,7 @@ public final class PickerPanelController: NSObject {
             menu.addItem(newWinItem)
         }
 
-        if !isPreview, let domain = Self.normalizedDomain(from: url) {
+        if !isPreview, let domain = url.hostWithoutWWW {
             if !menu.items.isEmpty { menu.addItem(.separator()) }
             let ruleItem = NSMenuItem(title: "Always Open \"\(domain)\" Here", action: #selector(contextAlwaysOpenDomain(_:)), keyEquivalent: "")
             ruleItem.target = self
@@ -780,6 +757,7 @@ public final class PickerPanelController: NSObject {
             menu.addItem(ruleItem)
         }
 
+        guard !menu.items.isEmpty else { return }
         isMenuTracking = true
         NSMenu.popUpContextMenu(menu, with: event, for: view)
         isMenuTracking = false
@@ -789,18 +767,14 @@ public final class PickerPanelController: NSObject {
         let idx = sender.tag
         guard idx >= 0 && idx < tiles.count,
               let privateDest = Self.privateVariant(for: tiles[idx].item.destination) else { return }
-        let cb = completion
-        dismiss(notify: false, restoreFocus: false)
-        cb?(.open(destination: privateDest, openInBackground: false, forceNewWindow: false))
+        finish(.open(destination: privateDest, openInBackground: false, forceNewWindow: false), restoreFocus: false)
     }
 
     @objc private func contextOpenNewWindow(_ sender: NSMenuItem) {
         let idx = sender.tag
         guard idx >= 0 && idx < tiles.count else { return }
         let dest = tiles[idx].item.destination
-        let cb = completion
-        dismiss(notify: false, restoreFocus: false)
-        cb?(.open(destination: dest, openInBackground: false, forceNewWindow: true))
+        finish(.open(destination: dest, openInBackground: false, forceNewWindow: true), restoreFocus: false)
     }
 
     @objc private func contextAlwaysOpenDomain(_ sender: NSMenuItem) {
@@ -808,94 +782,15 @@ public final class PickerPanelController: NSObject {
         let idx = sender.tag
         guard idx >= 0 && idx < tiles.count,
               let url = currentURL,
-              let domain = Self.normalizedDomain(from: url) else { return }
+              let domain = url.hostWithoutWWW else { return }
         let dest = tiles[idx].item.destination
-        let cb = completion
-        dismiss(notify: false, restoreFocus: false)
-        cb?(.openAndSaveDomainRule(destination: dest, domain: domain))
-    }
-
-    @objc private func moreButtonClicked(_ sender: NSButton) {
-        guard let url = currentURL else { return }
-        let menu = NSMenu()
-
-        let copyItem = NSMenuItem(title: "Copy", action: #selector(copyClicked), keyEquivalent: "c")
-        copyItem.image = NSImage(systemSymbolName: "doc.on.doc", accessibilityDescription: nil)
-        copyItem.target = self
-        menu.addItem(copyItem)
-
-        let qrItem = NSMenuItem(title: "QR Code", action: #selector(qrCodeClicked), keyEquivalent: "")
-        qrItem.image = NSImage(systemSymbolName: "qrcode", accessibilityDescription: nil)
-        qrItem.target = self
-        menu.addItem(qrItem)
-
-        menu.addItem(.separator())
-
-        let sharePicker = NSSharingServicePicker(items: [url])
-        self.activeSharePicker = sharePicker
-        let shareRoot = sharePicker.standardShareMenuItem
-        shareRoot.image = NSImage(systemSymbolName: "square.and.arrow.up", accessibilityDescription: nil)
-        menu.addItem(shareRoot)
-
-        isMenuTracking = true
-        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height + 4), in: sender)
-        isMenuTracking = false
-    }
-
-    @objc private func copyClicked() {
-        let cb = completion
-        dismiss(notify: false, restoreFocus: true)
-        cb?(.copyURL)
-    }
-
-    @objc private func qrCodeClicked() {
-        guard let url = currentURL, let panel, let anchor = panel.contentView else { return }
-        guard let qrImg = Self.generateQRCode(for: url.absoluteString, size: 180) else {
-            NSSound.beep()
-            let vc = NSViewController()
-            let container = NSView(frame: NSRect(x: 0, y: 0, width: 220, height: 52))
-            let msg = NSTextField(wrappingLabelWithString: "URL is too long to encode as a QR code.")
-            msg.frame = NSRect(x: 12, y: 12, width: 196, height: 28)
-            msg.alignment = .center
-            msg.font = NSFont.systemFont(ofSize: 11.5)
-            msg.textColor = .secondaryLabelColor
-            container.addSubview(msg)
-            vc.view = container
-            let pop = NSPopover()
-            pop.contentViewController = vc
-            pop.behavior = .transient
-            pop.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: .maxY)
-            self.qrPopover = pop
-            return
-        }
-
-        let vc = NSViewController()
-        let container = NSView(frame: NSRect(x: 0, y: 0, width: 204, height: 224))
-        let iv = NSImageView(frame: NSRect(x: 12, y: 32, width: 180, height: 180))
-        iv.image = qrImg
-        iv.imageScaling = .scaleProportionallyUpOrDown
-        container.addSubview(iv)
-
-        let caption = NSTextField(labelWithString: url.host ?? url.absoluteString)
-        caption.frame = NSRect(x: 12, y: 8, width: 180, height: 18)
-        caption.alignment = .center
-        caption.font = NSFont.systemFont(ofSize: 11)
-        caption.textColor = .secondaryLabelColor
-        caption.lineBreakMode = .byTruncatingMiddle
-        container.addSubview(caption)
-
-        vc.view = container
-        let pop = NSPopover()
-        pop.contentViewController = vc
-        pop.behavior = .transient
-        pop.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: .maxY)
-        self.qrPopover = pop
+        finish(.openAndSaveDomainRule(destination: dest, domain: domain), restoreFocus: false)
     }
 
     // MARK: - Outside Click & Resign Dismiss
 
     private func installDismissMonitors(for panel: FloatingPickerPanel) {
-        // Global monitor only fires for clicks delivered outside Vane's windows (picker + QR popover).
+        // Global monitor only fires for clicks delivered outside Vane's windows.
         globalClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -922,7 +817,6 @@ public final class PickerPanelController: NSObject {
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self, self.panel != nil, !self.isMenuTracking else { return }
-                if self.qrPopover?.isShown == true { return }
                 self.dismiss(notify: true, restoreFocus: false)
             }
         }
@@ -942,11 +836,6 @@ public final class PickerPanelController: NSObject {
     }
 
     // MARK: - Helpers
-
-    private static func normalizedDomain(from url: URL) -> String? {
-        guard let host = url.host?.lowercased(), !host.isEmpty else { return nil }
-        return host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
-    }
 
     private static func digitForKeyCode(_ keyCode: UInt16) -> Int? {
         switch keyCode {
@@ -971,7 +860,20 @@ public final class PickerPanelController: NSObject {
         return .browser(bundleID: bundleID, profileDirectory: profileDir, isPrivate: true)
     }
 
+    private static func attributedURLDisplay(_ url: URL) -> NSAttributedString {
+        let text = compactURLDisplay(url)
+        let result = NSMutableAttributedString(string: text, attributes: [
+            .font: NSFont.systemFont(ofSize: 12),
+            .foregroundColor: NSColor.labelColor
+        ])
+        if let host = url.hostWithoutWWW, let range = text.range(of: host, options: [.anchored, .caseInsensitive]) {
+            result.addAttribute(.font, value: NSFont.systemFont(ofSize: 12, weight: .semibold), range: NSRange(range, in: text))
+        }
+        return result
+    }
+
     private static func compactURLDisplay(_ url: URL) -> String {
+        if url.isFileURL { return url.path }
         var str = url.absoluteString
         if let r = str.range(of: "://") {
             str = String(str[r.upperBound...])
@@ -979,50 +881,5 @@ public final class PickerPanelController: NSObject {
         if str.hasPrefix("www.") { str = String(str.dropFirst(4)) }
         if str.hasSuffix("/") { str = String(str.dropLast()) }
         return str
-    }
-
-    /// Pure-Swift QR code renderer (zero CoreImage / NSCIImageRep linkage).
-    private static func generateQRCode(for string: String, size: CGFloat) -> NSImage? {
-        guard let matrix = QRCodeGenerator.generate(string, errorCorrection: .medium, quietZone: 4)
-            ?? QRCodeGenerator.generate(string, errorCorrection: .low, quietZone: 4) else {
-            return nil
-        }
-        let modulesCount = matrix.totalSize
-        let scale = max(1, Int(floor(max(size, CGFloat(modulesCount)) * 2.0 / CGFloat(modulesCount))))
-        let pixelSize = modulesCount * scale
-
-        let colorSpace = CGColorSpaceCreateDeviceGray()
-        guard let ctx = CGContext(
-            data: nil,
-            width: pixelSize,
-            height: pixelSize,
-            bitsPerComponent: 8,
-            bytesPerRow: pixelSize,
-            space: colorSpace,
-            bitmapInfo: CGImageAlphaInfo.none.rawValue
-        ) else {
-            return nil
-        }
-
-        ctx.setAllowsAntialiasing(false)
-        ctx.setShouldAntialias(false)
-        ctx.interpolationQuality = .none
-
-        // Fill white background (includes quiet zone)
-        ctx.setFillColor(gray: 1.0, alpha: 1.0)
-        ctx.fill(CGRect(x: 0, y: 0, width: pixelSize, height: pixelSize))
-
-        // Draw crisp dark modules (flip Y so row 0 is at the top)
-        ctx.setFillColor(gray: 0.0, alpha: 1.0)
-        for row in 0..<matrix.size {
-            let y = (modulesCount - 1 - (row + matrix.quietZone)) * scale
-            for col in 0..<matrix.size where matrix[row, col] {
-                let x = (col + matrix.quietZone) * scale
-                ctx.fill(CGRect(x: x, y: y, width: scale, height: scale))
-            }
-        }
-
-        guard let cgImage = ctx.makeImage() else { return nil }
-        return NSImage(cgImage: cgImage, size: NSSize(width: size, height: size))
     }
 }

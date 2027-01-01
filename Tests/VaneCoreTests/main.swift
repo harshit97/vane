@@ -1,7 +1,5 @@
-import CoreGraphics
 import Foundation
 import VaneCore
-import Vision
 
 // Zero-Xcode Swift test runner (runs cleanly with Apple Command Line Tools alone).
 final class MiniTestRunner {
@@ -45,52 +43,48 @@ final class MiniTestRunner {
 let t = MiniTestRunner()
 
 t.run("Domain matcher (exact, subdomain, comma-separated, *.sub)") {
-    let engine = RuleEngine()
     let matcher = URLMatcher(kind: .domain, pattern: "x.com, github.com")
-    try t.expect(engine.matches(matcher: matcher, url: URL(string: "https://x.com/user")!))
-    try t.expect(engine.matches(matcher: matcher, url: URL(string: "https://www.x.com/user")!))
-    try t.expect(engine.matches(matcher: matcher, url: URL(string: "https://blog.x.com/post")!))
-    try t.expect(engine.matches(matcher: matcher, url: URL(string: "https://gist.github.com/abc")!))
-    try t.expect(!engine.matches(matcher: matcher, url: URL(string: "https://notx.com")!))
-    try t.expect(!engine.matches(matcher: matcher, url: URL(string: "https://evilgithub.com")!))
+    try t.expect(RuleEngine.matches(matcher: matcher, url: URL(string: "https://x.com/user")!))
+    try t.expect(RuleEngine.matches(matcher: matcher, url: URL(string: "https://www.x.com/user")!))
+    try t.expect(RuleEngine.matches(matcher: matcher, url: URL(string: "https://blog.x.com/post")!))
+    try t.expect(RuleEngine.matches(matcher: matcher, url: URL(string: "https://gist.github.com/abc")!))
+    try t.expect(!RuleEngine.matches(matcher: matcher, url: URL(string: "https://notx.com")!))
+    try t.expect(!RuleEngine.matches(matcher: matcher, url: URL(string: "https://evilgithub.com")!))
 
     let subOnly = URLMatcher(kind: .domain, pattern: "*.example.com")
-    try t.expect(engine.matches(matcher: subOnly, url: URL(string: "https://docs.example.com")!))
-    try t.expect(!engine.matches(matcher: subOnly, url: URL(string: "https://example.com")!))
+    try t.expect(RuleEngine.matches(matcher: subOnly, url: URL(string: "https://docs.example.com")!))
+    try t.expect(!RuleEngine.matches(matcher: subOnly, url: URL(string: "https://example.com")!))
 }
 
 t.run("Hostname matcher") {
-    let engine = RuleEngine()
     let matcher = URLMatcher(kind: .hostname, pattern: "docs.apple.com, developer.apple.com")
-    try t.expect(engine.matches(matcher: matcher, url: URL(string: "https://docs.apple.com/swift")!))
-    try t.expect(engine.matches(matcher: matcher, url: URL(string: "https://developer.apple.com")!))
-    try t.expect(!engine.matches(matcher: matcher, url: URL(string: "https://apple.com")!))
-    try t.expect(!engine.matches(matcher: matcher, url: URL(string: "https://sub.docs.apple.com")!))
+    try t.expect(RuleEngine.matches(matcher: matcher, url: URL(string: "https://docs.apple.com/swift")!))
+    try t.expect(RuleEngine.matches(matcher: matcher, url: URL(string: "https://developer.apple.com")!))
+    try t.expect(!RuleEngine.matches(matcher: matcher, url: URL(string: "https://apple.com")!))
+    try t.expect(!RuleEngine.matches(matcher: matcher, url: URL(string: "https://sub.docs.apple.com")!))
 }
 
 t.run("Prefix, Contains, and Regex matchers (+ bad regex safety)") {
-    let engine = RuleEngine()
 
     let prefix = URLMatcher(kind: .urlPrefix, pattern: "github.com/acme/")
-    try t.expect(engine.matches(matcher: prefix, url: URL(string: "https://www.github.com/acme/repo")!))
-    try t.expect(!engine.matches(matcher: prefix, url: URL(string: "https://github.com/other/repo")!))
+    try t.expect(RuleEngine.matches(matcher: prefix, url: URL(string: "https://www.github.com/acme/repo")!))
+    try t.expect(!RuleEngine.matches(matcher: prefix, url: URL(string: "https://github.com/other/repo")!))
 
     let contains = URLMatcher(kind: .urlContains, pattern: "/pull/")
-    try t.expect(engine.matches(matcher: contains, url: URL(string: "https://github.com/org/repo/pull/42")!))
-    try t.expect(!engine.matches(matcher: contains, url: URL(string: "https://github.com/org/repo/issues/42")!))
+    try t.expect(RuleEngine.matches(matcher: contains, url: URL(string: "https://github.com/org/repo/pull/42")!))
+    try t.expect(!RuleEngine.matches(matcher: contains, url: URL(string: "https://github.com/org/repo/issues/42")!))
 
     let regex = URLMatcher(kind: .regex, pattern: #"^github\.com/[^/]+/[^/]+/pull/\d+$"#)
-    try t.expect(engine.matches(matcher: regex, url: URL(string: "https://github.com/apple/swift/pull/1234")!))
-    try t.expect(!engine.matches(matcher: regex, url: URL(string: "https://github.com/apple/swift/issues/1234")!))
+    try t.expect(RuleEngine.matches(matcher: regex, url: URL(string: "https://github.com/apple/swift/pull/1234")!))
+    try t.expect(!RuleEngine.matches(matcher: regex, url: URL(string: "https://github.com/apple/swift/issues/1234")!))
 
     let badRegex = URLMatcher(kind: .regex, pattern: "[unterminated(")
-    try t.expect(!engine.matches(matcher: badRegex, url: URL(string: "https://example.com")!))
-    try t.expect(engine.validateRegex("[unterminated(") != nil)
-    try t.expect(engine.validateRegex(#"^example\.com/foo$"#) == nil)
+    try t.expect(!RuleEngine.matches(matcher: badRegex, url: URL(string: "https://example.com")!))
+    try t.expect(RuleEngine.validateRegex("[unterminated(") != nil)
+    try t.expect(RuleEngine.validateRegex(#"^example\.com/foo$"#) == nil)
 }
 
 t.run("Rule AND/OR semantics and top-to-bottom ordering") {
-    let engine = RuleEngine()
     var config = VaneConfig()
     config.primaryDestination = .browser(bundleID: "com.apple.Safari")
     config.rules = [
@@ -108,7 +102,7 @@ t.run("Rule AND/OR semantics and top-to-bottom ordering") {
         )
     ]
 
-    let fromSlack = engine.resolve(
+    let fromSlack = RuleEngine.resolve(
         context: RouteContext(
             originalURL: URL(string: "https://github.com/org/repo")!,
             sourceAppBundleID: "com.tinyspeck.slackmacgap"
@@ -119,7 +113,7 @@ t.run("Rule AND/OR semantics and top-to-bottom ordering") {
     try t.expectEqual(fromSlack.matchedRuleName, "Slack GitHub -> Work Chrome")
     try t.expect(fromSlack.openInBackground)
 
-    let fromMail = engine.resolve(
+    let fromMail = RuleEngine.resolve(
         context: RouteContext(
             originalURL: URL(string: "https://github.com/org/repo")!,
             sourceAppBundleID: "com.apple.mail"
@@ -130,28 +124,26 @@ t.run("Rule AND/OR semantics and top-to-bottom ordering") {
     try t.expectEqual(fromMail.matchedRuleName, "Any GitHub -> Personal Firefox")
 }
 
-t.run("Built-in Apps (29 services), Figma exclusions, Zoom rewrite, loop prevention, run order") {
-    try t.expectEqual(BuiltInAppsRegistry.all.count, 29)
-    let engine = RuleEngine()
+t.run("Built-in Apps: Figma exclusions, Zoom rewrite, loop prevention, run order") {
     var config = VaneConfig()
     config.primaryDestination = .browser(bundleID: "com.apple.Safari")
     config.builtInAppOverrides["figma"] = .app(bundleID: "com.figma.Desktop")
     config.builtInAppOverrides["zoom"] = .app(bundleID: "us.zoom.xos")
 
-    let figmaDoc = engine.resolve(
+    let figmaDoc = RuleEngine.resolve(
         context: RouteContext(originalURL: URL(string: "https://www.figma.com/design/abc123/Mockup")!),
         config: config
     )
     try t.expectEqual(figmaDoc.destination, .app(bundleID: "com.figma.Desktop"))
     try t.expectEqual(figmaDoc.finalURL.scheme, "figma")
 
-    let figmaLogin = engine.resolve(
+    let figmaLogin = RuleEngine.resolve(
         context: RouteContext(originalURL: URL(string: "https://www.figma.com/login")!),
         config: config
     )
     try t.expectEqual(figmaLogin.destination, .browser(bundleID: "com.apple.Safari"))
 
-    let figmaLoop = engine.resolve(
+    let figmaLoop = RuleEngine.resolve(
         context: RouteContext(
             originalURL: URL(string: "https://www.figma.com/design/abc123/Mockup")!,
             sourceAppBundleID: "com.figma.Desktop"
@@ -160,7 +152,7 @@ t.run("Built-in Apps (29 services), Figma exclusions, Zoom rewrite, loop prevent
     )
     try t.expectEqual(figmaLoop.destination, .browser(bundleID: "com.apple.Safari"))
 
-    let zoom = engine.resolve(
+    let zoom = RuleEngine.resolve(
         context: RouteContext(originalURL: URL(string: "https://us02web.zoom.us/j/987654321?pwd=xyz")!),
         config: config
     )
@@ -176,7 +168,7 @@ t.run("Built-in Apps (29 services), Figma exclusions, Zoom rewrite, loop prevent
             runOrder: .afterBuiltInApps
         )
     ]
-    let afterOrder = engine.resolve(
+    let afterOrder = RuleEngine.resolve(
         context: RouteContext(originalURL: URL(string: "https://www.figma.com/file/xyz/Test")!),
         config: config
     )
@@ -184,20 +176,19 @@ t.run("Built-in Apps (29 services), Figma exclusions, Zoom rewrite, loop prevent
 }
 
 t.run("Self-routing loop prevention, Fn override, Screen-lock override") {
-    let engine = RuleEngine()
     var config = VaneConfig()
     config.primaryDestination = .browser(bundleID: "dev.harshit.vane")
-    let selfLoop = engine.resolve(context: RouteContext(originalURL: URL(string: "https://example.com")!), config: config)
+    let selfLoop = RuleEngine.resolve(context: RouteContext(originalURL: URL(string: "https://example.com")!), config: config)
     try t.expectEqual(selfLoop.destination, .prompt)
 
     config.primaryDestination = .prompt
     config.alternativeDestination = .browser(bundleID: "com.apple.Safari")
     config.prompt.skipWhenScreenLocked = true
 
-    let fnDecision = engine.resolve(context: RouteContext(originalURL: URL(string: "https://example.com")!, isFnPressed: true), config: config)
+    let fnDecision = RuleEngine.resolve(context: RouteContext(originalURL: URL(string: "https://example.com")!, isFnPressed: true), config: config)
     try t.expectEqual(fnDecision.destination, .browser(bundleID: "com.apple.Safari"))
 
-    let lockDecision = engine.resolve(context: RouteContext(originalURL: URL(string: "https://example.com")!, isScreenLocked: true), config: config)
+    let lockDecision = RuleEngine.resolve(context: RouteContext(originalURL: URL(string: "https://example.com")!, isScreenLocked: true), config: config)
     try t.expectEqual(lockDecision.destination, .browser(bundleID: "com.apple.Safari"))
 }
 
@@ -228,18 +219,6 @@ t.run("Offline redirect unwrapping (SafeLinks, Google, Slack, Proofpoint)") {
 
     let proofpoint = URL(string: "https://urldefense.com/v3/__https://docs.swift.org/swift-book/__;!!abc123")!
     try t.expectEqual(URLCleaner.unwrapRedirects(proofpoint).absoluteString, "https://docs.swift.org/swift-book/")
-}
-
-t.run("Force HTTPS (public vs localhost/LAN), Songlink, mailto strip") {
-    try t.expectEqual(URLCleaner.upgradeToHTTPSIfAppropriate(URL(string: "http://example.com/page")!).absoluteString, "https://example.com/page")
-    try t.expectEqual(URLCleaner.upgradeToHTTPSIfAppropriate(URL(string: "http://localhost:3000/app")!).absoluteString, "http://localhost:3000/app")
-    try t.expectEqual(URLCleaner.upgradeToHTTPSIfAppropriate(URL(string: "http://192.168.1.10/admin")!).absoluteString, "http://192.168.1.10/admin")
-    try t.expectEqual(URLCleaner.upgradeToHTTPSIfAppropriate(URL(string: "http://printer.local/")!).absoluteString, "http://printer.local/")
-
-    let sp = URL(string: "https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT")!
-    let sl = URLCleaner.convertMusicURLToSonglink(sp)
-    try t.expect(sl?.absoluteString.hasPrefix("https://song.link/") == true)
-    try t.expectEqual(URLCleaner.stripMailtoPrefix("mailto:ada@example.com"), "ada@example.com")
 }
 
 t.run("Chromium & Firefox profile parsing + launch arguments") {
@@ -291,28 +270,13 @@ t.run("Chromium & Firefox profile parsing + launch arguments") {
         ),
         ["-private-window", "https://example.com"]
     )
-}
-
-t.run("Lazy JavaScriptCore URL transforms (success + custom scheme + error safety)") {
-    let transformer = URLTransformer()
-    let out = transformer.transform(
-        url: URL(string: "https://x.com/user/status/1?foo=bar")!,
-        script: "$.url.hostname = 'xcancel.com'; $.url.searchParams.delete('foo');"
+    try t.expectEqual(
+        BrowserDiscovery.launchArguments(
+            for: .browser(bundleID: "com.google.Chrome", profileDirectory: "Profile 1", isPrivate: true),
+            url: URL(fileURLWithPath: "/tmp/my report.html")
+        ),
+        ["--profile-directory=Profile 1", "--incognito", "--", "file:///tmp/my%20report.html"]
     )
-    try t.expect(out.errorMessage == nil)
-    try t.expect(out.changed)
-    try t.expectEqual(out.url.absoluteString, "https://xcancel.com/user/status/1")
-
-    let containerOut = transformer.transform(
-        url: URL(string: "https://docs.company.com/spec")!,
-        script: "$.url = new URL('ext+container:name=Work&url=' + encodeURIComponent($.url.href));"
-    )
-    try t.expect(containerOut.errorMessage == nil)
-    try t.expect(containerOut.url.absoluteString.hasPrefix("ext+container:name=Work"))
-
-    let bad = transformer.transform(url: URL(string: "https://example.com")!, script: "const x = {{{;")
-    try t.expect(bad.errorMessage != nil)
-    try t.expectEqual(bad.url.absoluteString, "https://example.com")
 }
 
 t.run("ConfigStore round-trip & hot-path routing speed (< 2000 µs)") {
@@ -334,10 +298,9 @@ t.run("ConfigStore round-trip & hot-path routing speed (< 2000 µs)") {
     try t.expectEqual(reloaded.config.primaryDestination, .browser(bundleID: "com.apple.Safari"))
     try t.expectEqual(reloaded.config.rules.count, 1)
 
-    let engine = RuleEngine()
     let url = URL(string: "https://github.com/harshit/vane")!
-    _ = engine.resolve(context: RouteContext(originalURL: url), config: reloaded.config)
-    let decision = engine.resolve(context: RouteContext(originalURL: url), config: reloaded.config)
+    _ = RuleEngine.resolve(context: RouteContext(originalURL: url), config: reloaded.config)
+    let decision = RuleEngine.resolve(context: RouteContext(originalURL: url), config: reloaded.config)
     try t.expectEqual(decision.matchedRuleName, "Fast Regex")
     try t.expect(decision.elapsedMicroseconds < 2_000, "Latency \(decision.elapsedMicroseconds) µs exceeded 2000 µs")
     print("    (hot-path regex routing latency: \(decision.elapsedMicroseconds) µs)")
@@ -350,19 +313,17 @@ t.run("Tolerant VaneConfig decoding & Destination normalization/idKey collision 
     {
       "primaryDestination": { "browser": { "bundleID": "com.apple.Safari", "profileDirectory": "" } },
       "rules": [
-        { "name": "Partial Rule", "destination": { "copyURL": {} } }
+        { "name": "Partial Rule", "destination": { "prompt": {} } }
       ],
       "shownBrowsers": [
         { "id": "stale-id-should-be-ignored", "destination": { "browser": { "bundleID": "com.google.Chrome", "profileDirectory": "Work" } } }
       ],
       "prompt": {},
-      "extras": {},
       "advanced": { "hotkeys": {} }
     }
     """.data(using: .utf8)!
 
     let decoded = try JSONDecoder().decode(VaneConfig.self, from: minimalJSON)
-    try t.expectEqual(decoded.schemaVersion, VaneConfig.currentSchemaVersion)
     try t.expectEqual(decoded.primaryDestination, .browser(bundleID: "com.apple.Safari", profileDirectory: nil, isPrivate: false))
     try t.expectEqual(decoded.primaryDestination.profileDirectory, nil)
     try t.expectEqual(decoded.rules.count, 1)
@@ -387,7 +348,7 @@ t.run("Tolerant VaneConfig decoding & Destination normalization/idKey collision 
     try t.expect(dColon != dPriv)
 }
 
-t.run("ConfigStore corrupt backup deduplication & HistoryStore clear-vs-record + lossy decoding") {
+t.run("ConfigStore corrupt backup deduplication") {
     let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("vane-batch-a-\(UUID().uuidString)")
     defer { try? FileManager.default.removeItem(at: tmpDir) }
     try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
@@ -402,92 +363,9 @@ t.run("ConfigStore corrupt backup deduplication & HistoryStore clear-vs-record +
     let backups = try FileManager.default.contentsOfDirectory(at: tmpDir, includingPropertiesForKeys: nil)
         .filter { $0.lastPathComponent.hasPrefix("config.corrupt-") }
     try t.expectEqual(backups.count, 1, "Expected exactly 1 corrupt backup, got \(backups.count)")
-
-    // HistoryStore default lives in History/ subdirectory
-    try t.expectEqual(HistoryStore.defaultHistoryURL.deletingLastPathComponent().lastPathComponent, "History")
-
-    // HistoryStore lossy decoding keeps valid entries when one entry is corrupt
-    let histDir = tmpDir.appendingPathComponent("History")
-    let histURL = histDir.appendingPathComponent("history.json")
-    try FileManager.default.createDirectory(at: histDir, withIntermediateDirectories: true)
-    let goodEntry = RoutingLogEntry(
-        originalURL: "https://example.com",
-        finalURL: "https://example.com",
-        sourceAppBundleID: "com.apple.mail",
-        destinationKey: "browser:com.apple.Safari:",
-        destinationDisplayName: "Safari",
-        matchedRuleName: nil,
-        trace: ["ok"],
-        elapsedMicroseconds: 10
-    )
-    let goodData = try JSONEncoder().encode(goodEntry)
-    let goodJSON = String(data: goodData, encoding: .utf8)!
-    let mixedJSON = "[\(goodJSON), {\"corrupt\": true, \"missing_required\": 123}]"
-    try Data(mixedJSON.utf8).write(to: histURL)
-
-    let hs = HistoryStore(historyURL: histURL, loadPersisted: true)
-    try t.expectEqual(hs.historyEntries().count, 1)
-    try t.expectEqual(hs.historyEntries()[0].originalURL, "https://example.com")
-
-    // Concurrent record vs clearHistory must never resurrect history.json after clearHistory returns
-    let raceHistURL = histDir.appendingPathComponent("race-history.json")
-    let raceStore = HistoryStore(historyURL: raceHistURL, loadPersisted: false)
-    let group = DispatchGroup()
-    for i in 0..<20 {
-        group.enter()
-        DispatchQueue.global().async {
-            let e = RoutingLogEntry(
-                originalURL: "https://example.com/\(i)",
-                finalURL: "https://example.com/\(i)",
-                sourceAppBundleID: nil,
-                destinationKey: "prompt",
-                destinationDisplayName: "Prompt",
-                matchedRuleName: nil,
-                trace: [],
-                elapsedMicroseconds: 1
-            )
-            raceStore.record(e, persistToHistory: true)
-            group.leave()
-        }
-    }
-    group.wait()
-    raceStore.flush()
-    let persistedAfterRecords = HistoryStore(historyURL: raceHistURL, loadPersisted: true)
-    try t.expectEqual(
-        persistedAfterRecords.historyEntries().map(\.id),
-        raceStore.historyEntries().map(\.id),
-        "Persisted history snapshot must match latest in-memory generation"
-    )
-    raceStore.clearHistory()
-    raceStore.flush()
-    try t.expect(!FileManager.default.fileExists(atPath: raceHistURL.path), "history.json resurrected after clearHistory()")
-    try t.expectEqual(raceStore.historyEntries().count, 0)
-
-    // Verify 0600 permissions when written
-    raceStore.record(goodEntry, persistToHistory: true)
-    raceStore.flush()
-    let attrs = try FileManager.default.attributesOfItem(atPath: raceHistURL.path)
-    let perms = (attrs[.posixPermissions] as? NSNumber)?.intValue
-    try t.expectEqual(perms, 0o600, "Expected 0600 permissions on history.json")
-
-    // ConfigStore concurrent updates must not lose any updates
-    let concCfgURL = tmpDir.appendingPathComponent("concurrent-config.json")
-    let concStore = ConfigStore(configURL: concCfgURL)
-    let ug = DispatchGroup()
-    for i in 0..<25 {
-        ug.enter()
-        DispatchQueue.global().async {
-            concStore.update { cfg in
-                cfg.customAppPaths.append("/Applications/App\(i).app")
-            }
-            ug.leave()
-        }
-    }
-    ug.wait()
-    try t.expectEqual(concStore.config.customAppPaths.count, 25)
 }
 
-t.run("URLCleaner regression: non-destructive params, anchored hosts, encoding preservation, IPv4/IPv6, Songlink, mailto") {
+t.run("URLCleaner regression: non-destructive params, anchored hosts, encoding preservation, IPv4/IPv6") {
     // Generic / app-breaking params must NOT be stripped globally
     let safeParamsURL = URL(string: "https://example.com/search?j=1&l=en&u=alice&nd=2&pt=3&th=1&qid=9&psc=1&smid=x&partner=foo&promo=save&at_token=secret&mc_id=42&pk_key=abc&ved=keep&trk=keep")!
     try t.expectEqual(URLCleaner.stripTrackingParameters(safeParamsURL).absoluteString, safeParamsURL.absoluteString)
@@ -525,6 +403,9 @@ t.run("URLCleaner regression: non-destructive params, anchored hosts, encoding p
     // isLocalOrPrivateHost proper IP parsing
     try t.expect(!URLCleaner.isLocalOrPrivateHost("10.example.com"))
     try t.expect(!URLCleaner.isLocalOrPrivateHost("127.example.com"))
+    try t.expect(URLCleaner.isLocalOrPrivateHost("localhost"))
+    try t.expect(URLCleaner.isLocalOrPrivateHost("printer.local"))
+    try t.expect(URLCleaner.isLocalOrPrivateHost("192.168.1.10"))
     try t.expect(URLCleaner.isLocalOrPrivateHost("127.0.0.1"))
     try t.expect(URLCleaner.isLocalOrPrivateHost("100.64.0.1"))
     try t.expect(URLCleaner.isLocalOrPrivateHost("[::ffff:127.0.0.1]"))
@@ -532,21 +413,9 @@ t.run("URLCleaner regression: non-destructive params, anchored hosts, encoding p
     try t.expect(URLCleaner.isLocalOrPrivateHost("[fe80::1%en0]"))
     try t.expect(URLCleaner.isLocalOrPrivateHost("fd12:3456:789a::1"))
     try t.expect(!URLCleaner.isLocalOrPrivateHost("93.184.216.34"))
-
-    // Songlink strips tracking params, handles play.spotify.com, does not double-encode `%`
-    let spDirty = URL(string: "https://play.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT?si=trackme")!
-    let sl = URLCleaner.convertMusicURLToSonglink(spDirty)
-    try t.expect(sl != nil)
-    try t.expect(!sl!.absoluteString.contains("si=trackme"))
-    let spIntl = URL(string: "https://open.spotify.com/intl-en/track/4cOdK2wGLETKBW3PvgPWqT?si=abc")!
-    try t.expect(URLCleaner.convertMusicURLToSonglink(spIntl) != nil)
-
-    // mailto cleanup strips query and percent-decodes
-    try t.expectEqual(URLCleaner.stripMailtoPrefix("mailto:ada%2Blovelace@example.com?subject=Hello"), "ada+lovelace@example.com")
 }
 
 t.run("RuleEngine & BuiltInApps regression: afterBuiltInApps guards, case-insensitive IDs, scheme safety, hostname www, Zoom/Spotify/Notion/Teams") {
-    let engine = RuleEngine()
 
     // afterBuiltInApps must enforce sending-app loop prevention (including when primaryDestination also matches sender!)
     var cfg = VaneConfig()
@@ -561,7 +430,7 @@ t.run("RuleEngine & BuiltInApps regression: afterBuiltInApps guards, case-insens
             runOrder: .afterBuiltInApps
         )
     ]
-    let afterLoop = engine.resolve(
+    let afterLoop = RuleEngine.resolve(
         context: RouteContext(
             originalURL: URL(string: "https://example.com/doc")!,
             sourceAppBundleID: "com.acme.Reader",
@@ -578,7 +447,7 @@ t.run("RuleEngine & BuiltInApps regression: afterBuiltInApps guards, case-insens
     builtInPromptCfg.alternativeDestination = .browser(bundleID: "org.mozilla.firefox")
     builtInPromptCfg.prompt.skipWhenScreenLocked = true
     builtInPromptCfg.builtInAppOverrides["figma"] = .prompt
-    let figmaLocked = engine.resolve(
+    let figmaLocked = RuleEngine.resolve(
         context: RouteContext(
             originalURL: URL(string: "https://www.figma.com/design/123/Test")!,
             isScreenLocked: true
@@ -591,7 +460,7 @@ t.run("RuleEngine & BuiltInApps regression: afterBuiltInApps guards, case-insens
     var caseCfg = VaneConfig()
     caseCfg.primaryDestination = .browser(bundleID: "com.apple.Safari")
     caseCfg.builtInAppOverrides["figma"] = .app(bundleID: "com.figma.desktop")
-    let caseMatch = engine.resolve(
+    let caseMatch = RuleEngine.resolve(
         context: RouteContext(originalURL: URL(string: "https://www.figma.com/design/123/Test")!),
         config: caseCfg,
         installedBundleIDs: ["COM.FIGMA.DESKTOP"]
@@ -603,7 +472,7 @@ t.run("RuleEngine & BuiltInApps regression: afterBuiltInApps guards, case-insens
     var customOverrideCfg = VaneConfig()
     customOverrideCfg.primaryDestination = .browser(bundleID: "com.apple.Safari")
     customOverrideCfg.builtInAppOverrides["figma"] = .app(bundleID: "com.example.MyFigmaWrapper")
-    let customOverride = engine.resolve(
+    let customOverride = RuleEngine.resolve(
         context: RouteContext(originalURL: URL(string: "https://www.figma.com/design/123/Test")!),
         config: customOverrideCfg,
         installedBundleIDs: ["com.example.MyFigmaWrapper"]
@@ -613,17 +482,17 @@ t.run("RuleEngine & BuiltInApps regression: afterBuiltInApps guards, case-insens
 
     // Non-hierarchical scheme spoofing blocked
     let spoof = URL(string: "custom:foo?next=https://github.com/org/repo")!
-    try t.expect(!engine.matches(matcher: URLMatcher(kind: .urlPrefix, pattern: "github.com/"), url: spoof))
+    try t.expect(!RuleEngine.matches(matcher: URLMatcher(kind: .urlPrefix, pattern: "github.com/"), url: spoof))
 
     // Exact hostname must distinguish `www.`
     let wwwMatcher = URLMatcher(kind: .hostname, pattern: "example.com")
-    try t.expect(engine.matches(matcher: wwwMatcher, url: URL(string: "https://example.com/a")!))
-    try t.expect(!engine.matches(matcher: wwwMatcher, url: URL(string: "https://www.example.com/a")!))
+    try t.expect(RuleEngine.matches(matcher: wwwMatcher, url: URL(string: "https://example.com/a")!))
+    try t.expect(!RuleEngine.matches(matcher: wwwMatcher, url: URL(string: "https://www.example.com/a")!))
 
     // cleanDomainToken strips :port/?query/#frag and rejects degenerate `*.`
     let portMatcher = URLMatcher(kind: .domain, pattern: "example.com:8443/path?x=1#top")
-    try t.expect(engine.matches(matcher: portMatcher, url: URL(string: "https://sub.example.com/other")!))
-    try t.expect(!engine.matches(matcher: URLMatcher(kind: .domain, pattern: "*."), url: URL(string: "https://example.com")!))
+    try t.expect(RuleEngine.matches(matcher: portMatcher, url: URL(string: "https://sub.example.com/other")!))
+    try t.expect(!RuleEngine.matches(matcher: URLMatcher(kind: .domain, pattern: "*."), url: URL(string: "https://example.com")!))
 
     // Empty-pattern matcher must not break sourceApps-only rule
     let srcRule = RoutingRule(
@@ -632,7 +501,7 @@ t.run("RuleEngine & BuiltInApps regression: afterBuiltInApps guards, case-insens
         urlMatchers: [URLMatcher(kind: .domain, pattern: "   ")],
         sourceApps: ["com.tinyspeck.slackmacgap"]
     )
-    try t.expect(engine.matches(
+    try t.expect(RuleEngine.matches(
         rule: srcRule,
         url: URL(string: "https://example.com")!,
         context: RouteContext(originalURL: URL(string: "https://example.com")!, sourceAppBundleID: "com.tinyspeck.slackmacgap")
@@ -665,7 +534,7 @@ t.run("RuleEngine & BuiltInApps regression: afterBuiltInApps guards, case-insens
 }
 
 t.run("BrowserDiscovery regression: CLI injection rejection, [ProfileGroups], dedupe, initials, supportsProfiles, LibreWolf") {
-    // Reject leading-dash profileDirectory & non-HTTP URLs
+    // Reject leading-dash profileDirectory & URLs that are neither web nor file
     try t.expectEqual(
         BrowserDiscovery.launchArguments(
             for: .browser(bundleID: "com.google.Chrome", profileDirectory: "--user-data-dir=/tmp/evil", isPrivate: false),
@@ -676,7 +545,7 @@ t.run("BrowserDiscovery regression: CLI injection rejection, [ProfileGroups], de
     try t.expectEqual(
         BrowserDiscovery.launchArguments(
             for: .browser(bundleID: "com.google.Chrome", profileDirectory: nil, isPrivate: true),
-            url: URL(string: "file:///etc/passwd")!
+            url: URL(string: "javascript:alert(1)")!
         ),
         []
     )
@@ -731,191 +600,6 @@ t.run("BrowserDiscovery regression: CLI injection rejection, [ProfileGroups], de
 }
 
 // MARK: - Batch B Regression Tests
-
-t.run("Pure-Swift QRCodeGenerator: square matrix, finder patterns, version scaling (V1..V20), EC L/M") {
-    func verifyFinder(matrix: QRCodeMatrix, top: Int, left: Int) throws {
-        for dr in 0..<7 {
-            for dc in 0..<7 {
-                let dist = max(abs(dr - 3), abs(dc - 3))
-                let expected = (dist != 2)
-                try t.expectEqual(matrix[top + dr, left + dc], expected, "Finder mismatch at (\(top + dr), \(left + dc))")
-            }
-        }
-    }
-
-    let shortQR = QRCodeGenerator.generate("https://x.co", errorCorrection: .medium)!
-    try t.expectEqual(shortQR.version, 1)
-    try t.expectEqual(shortQR.size, 21)
-    try t.expectEqual(shortQR.totalSize, 29)
-    try t.expectEqual(shortQR.modules.count, shortQR.size * shortQR.size)
-    try verifyFinder(matrix: shortQR, top: 0, left: 0)
-    try verifyFinder(matrix: shortQR, top: 0, left: shortQR.size - 7)
-    try verifyFinder(matrix: shortQR, top: shortQR.size - 7, left: 0)
-    // Quiet zone modules must be light
-    try t.expect(!shortQR.isDark(paddedRow: 0, paddedCol: 0))
-    try t.expect(!shortQR.isDark(paddedRow: shortQR.totalSize - 1, paddedCol: shortQR.totalSize - 1))
-
-    // Medium URL (Version 2–4)
-    let medQR = QRCodeGenerator.generate("https://github.com/apple/swift/pull/12345?utm_source=test", errorCorrection: .medium)!
-    try t.expect(medQR.version >= 3)
-    try t.expectEqual(medQR.size, medQR.version * 4 + 17)
-    try verifyFinder(matrix: medQR, top: 0, left: 0)
-    try verifyFinder(matrix: medQR, top: 0, left: medQR.size - 7)
-    try verifyFinder(matrix: medQR, top: medQR.size - 7, left: 0)
-
-    // Long URL (Version 10+ with version info blocks & multi-group RS blocks)
-    let longURL = "https://example.com/path/" + String(repeating: "a", count: 240)
-    let longQR = QRCodeGenerator.generate(longURL, errorCorrection: .medium)!
-    try t.expect(longQR.version >= 10, "Expected V10+ for 265-byte URL, got V\(longQR.version)")
-    try t.expectEqual(longQR.size, longQR.version * 4 + 17)
-    try verifyFinder(matrix: longQR, top: 0, left: 0)
-    try verifyFinder(matrix: longQR, top: 0, left: longQR.size - 7)
-    try verifyFinder(matrix: longQR, top: longQR.size - 7, left: 0)
-
-    // EC level L fits strictly more data than M at same version
-    let lowQR = QRCodeGenerator.generate(longURL, errorCorrection: .low)!
-    try t.expect(lowQR.version <= longQR.version)
-
-    // Over-capacity payload returns nil cleanly
-    let huge = String(repeating: "z", count: 1500)
-    try t.expect(QRCodeGenerator.generate(huge, errorCorrection: .medium) == nil)
-}
-
-t.run("URLTransformer hardening: opaque scheme, lone %, userinfo, IPv6, searchParams, injection, isolation, timeout") {
-    let transformer = URLTransformer(timeoutSeconds: 0.25, idleTTLSeconds: 0)
-
-    // Unencoded opaque scheme with embedded `://` must NOT set _hasAuthority
-    let opaque = transformer.transform(
-        url: URL(string: "https://docs.example.com/spec")!,
-        script: "$.url = new URL('ext+container:name=Work&url=https://docs.example.com/spec');"
-    )
-    try t.expect(opaque.errorMessage == nil)
-    try t.expectEqual(opaque.url.absoluteString, "ext+container:name=Work&url=https://docs.example.com/spec")
-
-    // Lone `%` must NOT throw URIError
-    let lonePct = transformer.transform(
-        url: URL(string: "https://example.com/search?q=100%&keep=1")!,
-        script: "const q = $.url.searchParams.get('q'); $.url.pathname = '/ok'; if (q !== '100%') throw new Error('bad q:' + q);"
-    )
-    try t.expect(lonePct.errorMessage == nil, "Unexpected error: \(lonePct.errorMessage ?? "")")
-    try t.expectEqual(lonePct.url.path, "/ok")
-
-    // user:pass@ userinfo preservation
-    let userinfo = transformer.transform(
-        url: URL(string: "https://alice:s3cr3t@example.com:8443/app")!,
-        script: "$.url.pathname = '/dashboard';"
-    )
-    try t.expect(userinfo.errorMessage == nil)
-    try t.expectEqual(userinfo.url.absoluteString, "https://alice:s3cr3t@example.com:8443/dashboard")
-
-    // IPv6 host setter `[::1]` and `[::1]:9090`
-    let ipv6 = transformer.transform(
-        url: URL(string: "http://example.com/api")!,
-        script: "$.url.host = '[::1]'; if ($.url.hostname !== '[::1]' || $.url.port !== '') throw new Error('bad v6'); $.url.host = '[::1]:9090';"
-    )
-    try t.expect(ipv6.errorMessage == nil, "Unexpected error: \(ipv6.errorMessage ?? "")")
-    try t.expectEqual(ipv6.url.absoluteString, "http://[::1]:9090/api")
-
-    // Valueless query flag `?debug` + Symbol.iterator / .values() / .size / .sort()
-    let params = transformer.transform(
-        url: URL(string: "https://example.com/?z=2&debug&a=1")!,
-        script: """
-        const sp = $.url.searchParams;
-        if (sp.size !== 3) throw new Error('bad size: ' + sp.size);
-        const vals = Array.from(sp.values());
-        if (vals.join(',') !== '2,,1') throw new Error('bad values: ' + vals);
-        const pairs = [];
-        for (const [k, v] of sp) pairs.push(k + ':' + v);
-        if (pairs.length !== 3) throw new Error('bad iter');
-        sp.sort();
-        // trailing comment must not swallow return
-        """
-    )
-    try t.expect(params.errorMessage == nil, "Unexpected error: \(params.errorMessage ?? "")")
-    try t.expectEqual(params.url.absoluteString, "https://example.com/?a=1&debug&z=2")
-
-    // `\u2028`, quotes, backslashes passed as arguments (no JS source injection)
-    let injected = transformer.transform(
-        url: URL(string: "https://example.com/?a=1")!,
-        script: "if (sourceApp !== 'com.test\"\\\\\\u2028evil') throw new Error('mismatch'); $.url.pathname = '/safe';",
-        sourceAppBundleID: "com.test\"\\\u{2028}evil"
-    )
-    try t.expect(injected.errorMessage == nil, "Unexpected error: \(injected.errorMessage ?? "")")
-    try t.expectEqual(injected.url.path, "/safe")
-
-    // Global & Object.prototype isolation between scripts
-    let poison = transformer.transform(
-        url: URL(string: "https://example.com/")!,
-        script: "globalThis.leakedSecret = 'yes'; Object.prototype.pollutedFlag = true; $.url.pathname = '/poisoned';"
-    )
-    try t.expect(poison.errorMessage == nil)
-    let check = transformer.transform(
-        url: URL(string: "https://example.com/")!,
-        script: "if (typeof globalThis.leakedSecret !== 'undefined' || ({}).pollutedFlag) { $.url.pathname = '/LEAKED'; } else { $.url.pathname = '/clean'; }"
-    )
-    try t.expect(check.errorMessage == nil)
-    try t.expectEqual(check.url.path, "/clean")
-
-    // Bounded busy-wait verifies timeout rejection AND clean self-healing recovery without leaking a spinning thread
-    let hangTransformer = URLTransformer(timeoutSeconds: 0.05, idleTTLSeconds: 0)
-    let start = DispatchTime.now().uptimeNanoseconds
-    let timedOut = hangTransformer.transform(
-        url: URL(string: "https://example.com/")!,
-        script: "const end = Date.now() + 250; while (Date.now() < end) {}"
-    )
-    let elapsedMs = (DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
-    try t.expect(timedOut.errorMessage != nil, "Expected timeout error for slow script")
-    try t.expect(!timedOut.changed)
-    try t.expect(elapsedMs < 1_000, "Timeout took too long: \(elapsedMs) ms")
-    // Immediately while wedged, a second call fails fast
-    let whileWedged = hangTransformer.transform(
-        url: URL(string: "https://example.com/")!,
-        script: "$.url.pathname = '/fast';"
-    )
-    try t.expect(whileWedged.errorMessage != nil, "Expected wedged error while slow script still runs")
-    // Wait for bounded script to complete, then verify automatic self-healing
-    Thread.sleep(forTimeInterval: 0.35)
-    let recovered = hangTransformer.transform(
-        url: URL(string: "https://example.com/")!,
-        script: "$.url.pathname = '/healed';"
-    )
-    try t.expect(recovered.errorMessage == nil, "Expected self-heal after slow script finished: \(recovered.errorMessage ?? "")")
-    try t.expectEqual(recovered.url.path, "/healed")
-    hangTransformer.releaseIfUnused()
-
-    // WHATWG URL setter normalization (pathname, hash, protocol, search)
-    let norm = transformer.transform(
-        url: URL(string: "https://example.com/old")!,
-        script: """
-        $.url.protocol = 'http';
-        $.url.pathname = 'docs/guide';
-        $.url.search = 'k=v';
-        $.url.hash = 'section';
-        """
-    )
-    try t.expect(norm.errorMessage == nil, "Unexpected norm error: \(norm.errorMessage ?? "")")
-    try t.expectEqual(norm.url.absoluteString, "http://example.com/docs/guide?k=v#section")
-
-    // Normal concurrent calls serialize cleanly without false "timed-out script" errors
-    let concLock = NSLock()
-    var concErrors: [String] = []
-    DispatchQueue.concurrentPerform(iterations: 6) { idx in
-        let res = transformer.transform(
-            url: URL(string: "https://example.com/start")!,
-            script: "$.url.pathname = '/worker-\(idx)';"
-        )
-        if let err = res.errorMessage {
-            concLock.lock()
-            concErrors.append(err)
-            concLock.unlock()
-        } else if res.url.path != "/worker-\(idx)" {
-            concLock.lock()
-            concErrors.append("wrong path \(res.url.path)")
-            concLock.unlock()
-        }
-    }
-    try t.expectEqual(concErrors, [], "Concurrent transforms failed: \(concErrors)")
-}
 
 t.run("BrowserDiscovery.launchArguments with url: nil and Safari/WebKit forceNewWindow") {
     // App-only launches (url: nil)
@@ -1026,36 +710,11 @@ t.run("URLCleaner preserves functional params (Calendar eid, Maps cid, NYT gift,
     }
 }
 
-t.run("AdvancedConfig legacy expandRedirectsAndShortURLs migration") {
-    let dec = JSONDecoder()
-    // Default legacy true (no custom shorteners) -> offline true, online false
-    let d1 = try dec.decode(AdvancedConfig.self, from: Data(#"{"expandRedirectsAndShortURLs":true}"#.utf8))
-    try t.expectEqual(d1.unwrapRedirectsOffline, true)
-    try t.expectEqual(d1.expandShortURLsOnline, false)
-
-    // Explicit legacy false -> both false
-    let d2 = try dec.decode(AdvancedConfig.self, from: Data(#"{"expandRedirectsAndShortURLs":false}"#.utf8))
-    try t.expectEqual(d2.unwrapRedirectsOffline, false)
-    try t.expectEqual(d2.expandShortURLsOnline, false)
-
-    // Legacy true + custom shorteners -> both true
-    let d3 = try dec.decode(AdvancedConfig.self, from: Data(#"{"expandRedirectsAndShortURLs":true,"customShortenerDomains":["go.corp"]}"#.utf8))
-    try t.expectEqual(d3.unwrapRedirectsOffline, true)
-    try t.expectEqual(d3.expandShortURLsOnline, true)
-
-    // Re-encoding must NOT emit legacy key
-    let encoded = String(data: try JSONEncoder().encode(d1), encoding: .utf8)!
-    try t.expect(!encoded.contains("expandRedirectsAndShortURLs"))
-    try t.expect(encoded.contains("unwrapRedirectsOffline"))
-    try t.expect(encoded.contains("expandShortURLsOnline"))
-}
-
 t.run("Built-in app browser override applies even when clicked from native desktop app") {
-    let engine = RuleEngine()
     var cfg = VaneConfig()
     cfg.builtInAppOverrides["figma"] = .browser(bundleID: "com.google.Chrome", profileDirectory: "Profile 1", isPrivate: false)
 
-    let fromFigmaToBrowser = engine.resolve(
+    let fromFigmaToBrowser = RuleEngine.resolve(
         context: RouteContext(
             originalURL: URL(string: "https://www.figma.com/design/abc/Spec")!,
             sourceAppBundleID: "com.figma.Desktop"
@@ -1070,7 +729,7 @@ t.run("Built-in app browser override applies even when clicked from native deskt
     // Native app override still skips to prevent loop back to Figma
     cfg.builtInAppOverrides["figma"] = .app(bundleID: "com.figma.Desktop")
     cfg.primaryDestination = .browser(bundleID: "com.apple.Safari", profileDirectory: nil, isPrivate: false)
-    let fromFigmaToNative = engine.resolve(
+    let fromFigmaToNative = RuleEngine.resolve(
         context: RouteContext(
             originalURL: URL(string: "https://www.figma.com/design/abc/Spec")!,
             sourceAppBundleID: "com.figma.Desktop"
@@ -1092,7 +751,7 @@ t.run("ConfigStore live reload catches in-place truncate+write edits") {
     let sem = DispatchSemaphore(value: 0)
     var reloadedFlag = false
     store.onReload = { cfg in
-        if cfg.advanced.storeHistory {
+        if cfg.advanced.expandShortURLsOnline {
             reloadedFlag = true
             sem.signal()
         }
@@ -1102,7 +761,7 @@ t.run("ConfigStore live reload catches in-place truncate+write edits") {
 
     // Perform an IN-PLACE truncate+write (same inode, not atomic rename)
     var updated = VaneConfig()
-    updated.advanced.storeHistory = true
+    updated.advanced.expandShortURLsOnline = true
     let data = try JSONEncoder().encode(updated)
     let fh = try FileHandle(forWritingTo: cfgURL)
     try fh.truncate(atOffset: 0)
@@ -1113,73 +772,21 @@ t.run("ConfigStore live reload catches in-place truncate+write edits") {
     try t.expect(res == .success && reloadedFlag, "Expected kqueue file watcher to catch in-place edit")
 }
 
-t.run("QRCodeGenerator Vision barcode round-trip decode (V1, V4, V10, UTF-8)") {
-    let payloads = [
-        "https://x.co",
-        "https://github.com/harshit97/vane?tab=readme",
-        "https://example.com/path/" + String(repeating: "a", count: 220),
-        "https://example.com/café/🚀"
-    ]
-    for payload in payloads {
-        guard let matrix = QRCodeGenerator.generate(payload, errorCorrection: .medium) else {
-            throw MiniTestRunner.TestFailure(message: "Failed to encode QR for \(payload)")
-        }
-        let scale = 6
-        let dim = matrix.totalSize * scale
-        let colorSpace = CGColorSpaceCreateDeviceGray()
-        guard let ctx = CGContext(
-            data: nil,
-            width: dim,
-            height: dim,
-            bitsPerComponent: 8,
-            bytesPerRow: dim,
-            space: colorSpace,
-            bitmapInfo: CGImageAlphaInfo.none.rawValue
-        ) else {
-            throw MiniTestRunner.TestFailure(message: "Failed to create CGContext")
-        }
-        ctx.setFillColor(gray: 1.0, alpha: 1.0)
-        ctx.fill(CGRect(x: 0, y: 0, width: dim, height: dim))
-        ctx.setFillColor(gray: 0.0, alpha: 1.0)
-        for r in 0..<matrix.totalSize {
-            for c in 0..<matrix.totalSize where matrix.isDark(paddedRow: r, paddedCol: c) {
-                let y = dim - (r + 1) * scale
-                ctx.fill(CGRect(x: c * scale, y: y, width: scale, height: scale))
-            }
-        }
-        guard let cgImage = ctx.makeImage() else {
-            throw MiniTestRunner.TestFailure(message: "Failed to create CGImage")
-        }
-        let request = VNDetectBarcodesRequest()
-        request.symbologies = [.qr]
-        let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
-        try handler.perform([request])
-        let decoded = request.results?.first?.payloadStringValue
-        try t.expectEqual(decoded, payload, "Vision QR round-trip mismatch")
-    }
-}
-
-t.run("RegexCache LRU eviction & BuiltInAppsRegistry indexed lookup") {
-    let cache = RegexCache(maxCapacity: 3)
-    _ = cache.regex(for: "aaa")
-    _ = cache.regex(for: "bbb")
-    _ = cache.regex(for: "ccc")
-    // Touch "aaa" so "bbb" becomes least-recently-used
-    _ = cache.regex(for: "aaa")
-    // Insert "ddd" -> should evict "bbb" only, keeping "aaa", "ccc", "ddd"
-    _ = cache.regex(for: "ddd")
-    if case .success(let re) = cache.regex(for: "aaa") {
-        try t.expectEqual(re.pattern, "aaa")
-    } else {
-        throw MiniTestRunner.TestFailure(message: "Expected valid regex for aaa")
-    }
-
-    try t.expectEqual(BuiltInAppsRegistry.definition(for: "figma")?.name, "Figma")
-    try t.expectEqual(BuiltInAppsRegistry.definition(for: "nonexistent"), nil)
+t.run("BuiltInAppsRegistry indexed lookup") {
     let figmaCandidates = BuiltInAppsRegistry.candidateDefinitions(for: URL(string: "https://www.figma.com/design/abc/Test")!)
     try t.expect(figmaCandidates.contains(where: { $0.id == "figma" }))
     let emptyCandidates = BuiltInAppsRegistry.candidateDefinitions(for: URL(string: "https://totally-unknown.example.org/foo")!)
     try t.expectEqual(emptyCandidates.count, 0)
+}
+
+t.run("Mixed-case site tracking params are stripped") {
+    let cases = [
+        ("https://x.substack.com/p/a?isFreemail=true&keep=1", "https://x.substack.com/p/a?keep=1"),
+        ("https://www.aliexpress.com/item/1.html?curpageLogUid=abc&keep=1", "https://www.aliexpress.com/item/1.html?keep=1")
+    ]
+    for (input, expected) in cases {
+        try t.expectEqual(URLCleaner.stripTrackingParameters(URL(string: input)!).absoluteString, expected)
+    }
 }
 
 t.finish()

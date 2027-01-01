@@ -3,16 +3,9 @@ import Foundation
 import VaneCore
 
 @MainActor
-public final class LogAndHistoryWindowController: NSWindowController, NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate {
-    public enum Mode {
-        case log
-        case history
-    }
-
-    private let mode: Mode
-    private let historyStore: HistoryStore
-    private let configStore: ConfigStore
-    private let onReopen: (URL, Destination) -> Void
+public final class RoutingLogWindowController: NSWindowController, NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate {
+    private let routingLog: RoutingLog
+    private let onReopen: (URL) -> Void
     private let onCreateDomainRule: (String, Destination) -> Void
     public var onClose: (() -> Void)?
 
@@ -31,26 +24,21 @@ public final class LogAndHistoryWindowController: NSWindowController, NSWindowDe
     private var createRuleBtn: NSButton?
 
     public init(
-        mode: Mode,
-        historyStore: HistoryStore,
-        configStore: ConfigStore,
-        onReopen: @escaping (URL, Destination) -> Void,
+        routingLog: RoutingLog,
+        onReopen: @escaping (URL) -> Void,
         onCreateDomainRule: @escaping (String, Destination) -> Void
     ) {
-        self.mode = mode
-        self.historyStore = historyStore
-        self.configStore = configStore
+        self.routingLog = routingLog
         self.onReopen = onReopen
         self.onCreateDomainRule = onCreateDomainRule
 
-        let title = mode == .log ? "Vane — Routing Log" : "Vane — Link History (Last 100)"
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 700, height: 440),
             styleMask: [.titled, .closable, .resizable, .miniaturizable],
             backing: .buffered,
             defer: false
         )
-        window.title = title
+        window.title = "Vane — Routing Log"
         window.center()
         window.isReleasedWhenClosed = false
         super.init(window: window)
@@ -62,7 +50,7 @@ public final class LogAndHistoryWindowController: NSWindowController, NSWindowDe
     required init?(coder: NSCoder) { nil }
 
     public func reloadData() {
-        entries = mode == .log ? historyStore.recentLogs() : historyStore.historyEntries()
+        entries = routingLog.entries
         tableView.reloadData()
         updateDetail()
     }
@@ -86,8 +74,8 @@ public final class LogAndHistoryWindowController: NSWindowController, NSWindowDe
         // Top table
         let columns: [(id: String, title: String, width: CGFloat)] = [
             ("time", "Time", 76),
-            ("url", "URL", 270),
-            ("source", "Source", 130),
+            ("url", "URL", 205),
+            ("source", "Source", 110),
             ("dest", "Destination", 140),
             ("us", "Latency", 64)
         ]
@@ -112,6 +100,7 @@ public final class LogAndHistoryWindowController: NSWindowController, NSWindowDe
         detailTextView.font = NSFont.monospacedSystemFont(ofSize: 11.5, weight: .regular)
         detailTextView.backgroundColor = .textBackgroundColor
         detailTextView.textContainerInset = NSSize(width: 8, height: 8)
+        detailTextView.autoresizingMask = [.width]
         let detailScroll = NSScrollView()
         detailScroll.documentView = detailTextView
         detailScroll.hasVerticalScroller = true
@@ -129,16 +118,14 @@ public final class LogAndHistoryWindowController: NSWindowController, NSWindowDe
         let copy = SettingsUI.button(title: "Copy URL") { [weak self] in self?.copySelected() }
         let reopen = SettingsUI.button(title: "Reopen with Prompt") { [weak self] in self?.reopenSelected() }
         let createRule = SettingsUI.button(title: "Rule for Domain") { [weak self] in self?.createRuleForSelected() }
-        let clear = SettingsUI.button(title: mode == .log ? "Clear Log" : "Clear History") { [weak self] in self?.clearAll() }
+        let clear = SettingsUI.button(title: "Clear Log") { [weak self] in self?.routingLog.clear() }
         self.copyBtn = copy
         self.reopenBtn = reopen
         self.createRuleBtn = createRule
 
-        bar.addArrangedSubview(copy)
-        bar.addArrangedSubview(reopen)
-        bar.addArrangedSubview(createRule)
-        bar.addArrangedSubview(NSView())
-        bar.addArrangedSubview(clear)
+        bar.setViews([copy, reopen, createRule], in: .leading)
+        bar.setViews([clear], in: .trailing)
+        bar.setHuggingPriority(.required, for: .vertical)
 
         content.addSubview(split)
         content.addSubview(bar)
@@ -173,27 +160,26 @@ public final class LogAndHistoryWindowController: NSWindowController, NSWindowDe
             createRuleBtn?.isEnabled = false
             detailTextView.string = entries.isEmpty
                 ? "No routed links recorded yet."
-                : "Select a row to inspect routing trace, URL transforms, and latency."
+                : "Select a row to inspect routing trace, URL cleanup, and latency."
             return
         }
 
-        let url = URL(string: e.finalURL)
-        let dest = Self.parseDestination(idKey: e.destinationKey)
-        copyBtn?.isEnabled = (url != nil)
-        reopenBtn?.isEnabled = (url != nil)
-        createRuleBtn?.isEnabled = (url?.host?.isEmpty == false && dest != nil && dest != .prompt)
+        let decision = e.decision
+        copyBtn?.isEnabled = true
+        reopenBtn?.isEnabled = true
+        createRuleBtn?.isEnabled = decision.finalURL.hostWithoutWWW != nil && e.destination != .prompt
 
         var lines: [String] = [
-            "Original URL : \(e.originalURL)",
-            "Final URL    : \(e.finalURL)",
+            "Original URL : \(decision.originalURL.absoluteString)",
+            "Final URL    : \(decision.finalURL.absoluteString)",
             "Source App   : \(e.sourceAppBundleID ?? "(unknown)")",
-            "Matched Rule : \(e.matchedRuleName ?? "(Primary fallback)")",
-            "Destination  : \(e.destinationDisplayName) [\(e.destinationKey)]",
-            "Latency      : \(e.elapsedMicroseconds) µs",
+            "Matched Rule : \(decision.matchedRuleName ?? "(Primary fallback)")",
+            "Destination  : \(e.destinationDisplayName) [\(e.destination.idKey)]",
+            "Latency      : \(decision.elapsedMicroseconds) µs",
             "",
             "Trace:"
         ]
-        for step in e.trace {
+        for step in decision.trace {
             lines.append("  • \(step)")
         }
         detailTextView.string = lines.joined(separator: "\n")
@@ -213,13 +199,13 @@ public final class LogAndHistoryWindowController: NSWindowController, NSWindowDe
         case "time":
             text = Self.dateFormatter.string(from: e.timestamp)
         case "url":
-            text = e.finalURL
+            text = e.decision.finalURL.absoluteString
         case "source":
             text = e.sourceAppBundleID ?? "—"
         case "dest":
             text = e.destinationDisplayName
         case "us":
-            text = "\(e.elapsedMicroseconds) µs"
+            text = "\(e.decision.elapsedMicroseconds) µs"
         default:
             text = ""
         }
@@ -244,64 +230,18 @@ public final class LogAndHistoryWindowController: NSWindowController, NSWindowDe
 
     private func copySelected() {
         guard let e = selectedEntry() else { return }
-        let formatted: String
-        if let url = URL(string: e.finalURL) {
-            formatted = BrowserLauncher.formattedCopyString(for: url, extras: configStore.config.extras)
-        } else {
-            formatted = e.finalURL
-        }
-        let pb = NSPasteboard.general
-        pb.clearContents()
-        pb.setString(formatted, forType: .string)
+        BrowserLauncher.copyToClipboard(e.decision.finalURL)
     }
 
     private func reopenSelected() {
-        guard let e = selectedEntry(), let url = URL(string: e.finalURL) else { return }
-        onReopen(url, .prompt)
+        guard let e = selectedEntry() else { return }
+        onReopen(e.decision.finalURL)
     }
 
     private func createRuleForSelected() {
         guard let e = selectedEntry(),
-              let host = URL(string: e.finalURL)?.host?.lowercased(),
-              !host.isEmpty,
-              let dest = Self.parseDestination(idKey: e.destinationKey),
-              dest != .prompt else { return }
-        let domain = host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
-        onCreateDomainRule(domain, dest)
-    }
-
-    private static func parseDestination(idKey: String) -> Destination? {
-        if idKey == "prompt" { return .prompt }
-        if idKey == "copyURL" { return .copyURL }
-        if idKey.hasPrefix("shortcut:") {
-            return .shortcut(name: String(idKey.dropFirst("shortcut:".count)))
-        }
-        if idKey.hasPrefix("app:") {
-            return .app(bundleID: String(idKey.dropFirst("app:".count)))
-        }
-        if idKey.hasPrefix("browser:") {
-            let parts = idKey.dropFirst("browser:".count).split(separator: ":", omittingEmptySubsequences: false).map(String.init)
-            guard parts.count >= 2 else { return nil }
-            let bundleID = parts[0]
-            let decodedProfile = parts[1]
-                .replacingOccurrences(of: "%3A", with: ":")
-                .replacingOccurrences(of: "%25", with: "%")
-            let isPrivate = parts.count >= 3 && parts[2] == "private"
-            return .browser(
-                bundleID: bundleID,
-                profileDirectory: decodedProfile.isEmpty ? nil : decodedProfile,
-                isPrivate: isPrivate
-            )
-        }
-        return nil
-    }
-
-    private func clearAll() {
-        if mode == .log {
-            historyStore.clearLogs()
-        } else {
-            historyStore.clearHistory()
-        }
-        reloadData()
+              let domain = e.decision.finalURL.hostWithoutWWW,
+              e.destination != .prompt else { return }
+        onCreateDomainRule(domain, e.destination)
     }
 }

@@ -68,10 +68,10 @@ public struct URLCleaner: Sendable {
         ("tiktok.com", ["_r", "_t", "is_from_webapp", "sender_device", "sender_web_id", "u_code", "checksum", "sec_uid", "sec_user_id", "share_app_id", "share_item_id"]),
         ("reddit.com", ["share_id", "rdt", "ref", "ref_source", "st", "sh"]),
         ("amazon.", ["ref", "tag", "qid", "sr", "keywords", "psc", "th", "smid", "linkcode", "linkid", "camp", "creative", "creativeasin", "ascsubtag", "hvadid", "hvpos", "hvnetw", "hvrand", "hvpone", "hvptwo", "hvqmt", "hvdev", "hvdvcmdl", "hvlocint", "hvlocphy", "hvtargid", "hydadcr"]),
-        ("substack.com", ["r", "triedredirect", "isFreemail"]),
+        ("substack.com", ["r", "triedredirect", "isfreemail"]),
         ("medium.com", ["source"]),
         ("nytimes.com", ["smid", "searchresultposition"]),
-        ("aliexpress.com", ["spm", "algo_pvid", "algo_exp_id", "pdp_npi", "curpageLogUid", "utparam-url"]),
+        ("aliexpress.com", ["spm", "algo_pvid", "algo_exp_id", "pdp_npi", "curpageloguid", "utparam-url"]),
         ("ebay.com", ["_trkparms", "_trksid", "amdata", "hash", "epid", "var"]),
         ("bilibili.com", ["spm_id_from", "from_source", "vd_source", "share_source", "share_medium", "share_plat", "share_session_id", "share_tag", "bbid", "ts"])
     ]
@@ -355,23 +355,7 @@ public struct URLCleaner: Sendable {
         return components.url ?? url
     }
 
-    // MARK: - Force HTTPS
-
-    public static func upgradeToHTTPSIfAppropriate(_ url: URL) -> URL {
-        guard url.scheme?.lowercased() == "http",
-              let host = url.host?.lowercased(), !host.isEmpty else {
-            return url
-        }
-        if isLocalOrPrivateHost(host) {
-            return url
-        }
-        var components = URLComponents(url: url, resolvingAgainstBaseURL: false)
-        components?.scheme = "https"
-        if components?.port == 80 {
-            components?.port = nil
-        }
-        return components?.url ?? url
-    }
+    // MARK: - Local & Private Hosts
 
     private static func isPrivateIPv4Bytes(_ b: (UInt8, UInt8, UInt8, UInt8)) -> Bool {
         switch (b.0, b.1) {
@@ -449,55 +433,6 @@ public struct URLCleaner: Sendable {
         return false
     }
 
-    // MARK: - Songlink Music Conversion
-
-    public static func convertMusicURLToSonglink(_ url: URL) -> URL? {
-        let clean = stripTrackingParameters(url)
-        guard let host = clean.host?.lowercased() else { return nil }
-        let path = clean.path.lowercased()
-        let isMusicTrackOrAlbum: Bool = {
-            if host == "open.spotify.com" || host == "play.spotify.com" {
-                let parts = path.split(separator: "/").map(String.init)
-                let offset = (parts.first?.hasPrefix("intl-") == true) ? 1 : 0
-                if parts.count >= offset + 2 && (parts[offset] == "track" || parts[offset] == "album") {
-                    return true
-                }
-            }
-            if host == "music.apple.com" && (path.contains("/album/") || path.contains("/song/")) {
-                return true
-            }
-            if (host == "tidal.com" || host == "listen.tidal.com") && (path.contains("/track/") || path.contains("/album/")) {
-                return true
-            }
-            if (host == "deezer.com" || host.hasSuffix(".deezer.com")) && (path.contains("/track/") || path.contains("/album/")) {
-                return true
-            }
-            return false
-        }()
-        guard isMusicTrackOrAlbum else { return nil }
-        let allowed = CharacterSet.urlPathAllowed.union(CharacterSet(charactersIn: "%"))
-        guard let encoded = clean.absoluteString.addingPercentEncoding(withAllowedCharacters: allowed) else {
-            return nil
-        }
-        return URL(string: "https://song.link/\(encoded)")
-    }
-
-    // MARK: - Mailto Cleanup
-
-    public static func stripMailtoPrefix(_ text: String) -> String {
-        guard text.lowercased().hasPrefix("mailto:") else {
-            return text
-        }
-        var remainder = String(text.dropFirst(7))
-        if let qIdx = remainder.firstIndex(of: "?") {
-            remainder = String(remainder[..<qIdx])
-        }
-        if let hashIdx = remainder.firstIndex(of: "#") {
-            remainder = String(remainder[..<hashIdx])
-        }
-        return remainder.removingPercentEncoding ?? remainder
-    }
-
     // MARK: - Opt-in Short URL Expansion (Network HEAD, redirect-blocking)
 
     private final class RedirectBlockerDelegate: NSObject, URLSessionTaskDelegate, Sendable {
@@ -523,8 +458,7 @@ public struct URLCleaner: Sendable {
     }()
 
     public static func isShortenerURL(_ url: URL, customDomains: [String]) -> Bool {
-        guard let host = url.host?.lowercased() else { return false }
-        let bare = host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
+        guard let bare = url.hostWithoutWWW else { return false }
         if defaultShortenerDomains.contains(bare) { return true }
         for d in customDomains {
             let cleaned = d.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()

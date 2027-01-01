@@ -16,7 +16,6 @@ final class RuleEditorSheetController: NSWindowController, NSTextFieldDelegate {
     }
 
     private let browserService: BrowserService
-    private let ruleEngine: RuleEngine
     private var rule: RoutingRule
     private var editableMatchers: [EditableMatcher]
     private var editableSourceApps: [EditableSourceApp]
@@ -32,26 +31,21 @@ final class RuleEditorSheetController: NSWindowController, NSTextFieldDelegate {
 
     private let bgCheck = NSButton(checkboxWithTitle: "", target: nil, action: nil)
     private let newWinCheck = NSButton(checkboxWithTitle: "", target: nil, action: nil)
-    private let airDropCheck = NSButton(checkboxWithTitle: "", target: nil, action: nil)
     private let runOrderPopup = NSPopUpButton()
-    private let transformCheck = NSButton(checkboxWithTitle: "", target: nil, action: nil)
-    private var activeScriptSheet: ScriptEditorSheetController?
 
     init(
         rule: RoutingRule,
         browserService: BrowserService,
-        ruleEngine: RuleEngine,
         onSave: @escaping (RoutingRule) -> Void
     ) {
         self.rule = rule
         self.editableMatchers = rule.urlMatchers.map { EditableMatcher(matcher: $0) }
         self.editableSourceApps = rule.sourceApps.map { EditableSourceApp(bundleID: $0) }
         self.browserService = browserService
-        self.ruleEngine = ruleEngine
         self.onSave = onSave
 
         let win = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 540, height: 590),
+            contentRect: NSRect(x: 0, y: 0, width: 540, height: 500),
             styleMask: [.titled, .closable, .resizable],
             backing: .buffered,
             defer: false
@@ -83,9 +77,7 @@ final class RuleEditorSheetController: NSWindowController, NSTextFieldDelegate {
         SettingsUI.populateDestinationPopUp(
             destPopup,
             browserService: browserService,
-            selected: rule.destination,
-            includePrompt: true,
-            includeCopyURL: true
+            selected: rule.destination
         )
         destPopup.widthAnchor.constraint(equalToConstant: 260).isActive = true
 
@@ -164,8 +156,6 @@ final class RuleEditorSheetController: NSWindowController, NSTextFieldDelegate {
         mainStack.addArrangedSubview(SettingsUI.makeSectionHeader("Advanced"))
         bgCheck.state = rule.openInBackground ? .on : .off
         newWinCheck.state = rule.forceNewWindow ? .on : .off
-        airDropCheck.state = rule.airDropOnly ? .on : .off
-        transformCheck.state = rule.transformEnabled ? .on : .off
 
         runOrderPopup.removeAllItems()
         for ord in RuleRunOrder.allCases {
@@ -175,18 +165,10 @@ final class RuleEditorSheetController: NSWindowController, NSTextFieldDelegate {
             runOrderPopup.selectItem(at: idx)
         }
 
-        let editScriptBtn = SettingsUI.button(title: "Edit Script…", controlSize: .small) { [weak self] in
-            self?.editRuleScript()
-        }
-        let transformRowTrailing = NSStackView(views: [transformCheck, editScriptBtn])
-        transformRowTrailing.spacing = 8
-
         let advCard = SettingsUI.makeCard(rows: [
             SettingsUI.makeRow(title: "Open in background", subtitle: "Open URL without bringing the browser to the front", trailing: bgCheck),
             SettingsUI.makeRow(title: "Force new window", subtitle: "Open in a new window instead of a tab (where supported)", trailing: newWinCheck),
-            SettingsUI.makeRow(title: "AirDrop only", subtitle: "Only match links received via AirDrop", trailing: airDropCheck),
-            SettingsUI.makeRow(title: "Run", subtitle: "Priority relative to built-in Apps rules", trailing: runOrderPopup),
-            SettingsUI.makeRow(title: "Transform URL", subtitle: "Run JavaScript after this rule matches", trailing: transformRowTrailing)
+            SettingsUI.makeRow(title: "Run", subtitle: "Priority relative to built-in Apps rules", trailing: runOrderPopup)
         ])
         mainStack.addArrangedSubview(advCard)
         advCard.widthAnchor.constraint(equalTo: mainStack.widthAnchor).isActive = true
@@ -355,11 +337,11 @@ final class RuleEditorSheetController: NSWindowController, NSTextFieldDelegate {
         var matchedAny = false
         for item in editableMatchers {
             let m = item.matcher
-            if m.kind == .regex && !m.pattern.isEmpty, let err = ruleEngine.validateRegex(m.pattern) {
+            if m.kind == .regex && !m.pattern.isEmpty, let err = RuleEngine.validateRegex(m.pattern) {
                 invalidErrors.append(err)
                 continue
             }
-            if ruleEngine.matches(matcher: m, url: url) {
+            if RuleEngine.matches(matcher: m, url: url) {
                 matchedAny = true
             }
         }
@@ -400,25 +382,9 @@ final class RuleEditorSheetController: NSWindowController, NSTextFieldDelegate {
         }
     }
 
-    private func editRuleScript() {
-        guard let win = window else { return }
-        let sheet = ScriptEditorSheetController(
-            title: "Rule URL Transform Script",
-            initialScript: rule.transformScript,
-            sampleURL: sampleURLField.stringValue,
-            ruleEngine: ruleEngine
-        ) { [weak self] newScript in
-            self?.rule.transformScript = newScript
-        }
-        activeScriptSheet = sheet
-        win.beginSheet(sheet.window!) { [weak self] _ in
-            self?.activeScriptSheet = nil
-        }
-    }
-
     private func saveClicked() {
         for item in editableMatchers where item.matcher.kind == .regex && !item.matcher.pattern.isEmpty {
-            if let err = ruleEngine.validateRegex(item.matcher.pattern) {
+            if let err = RuleEngine.validateRegex(item.matcher.pattern) {
                 SettingsUI.presentErrorSheet(
                     on: window,
                     title: "Invalid regular expression",
@@ -436,18 +402,16 @@ final class RuleEditorSheetController: NSWindowController, NSTextFieldDelegate {
                 ? rule.urlMatchers[0].pattern
                 : (rule.sourceApps.first ?? "Unnamed Rule")
         }
-        if let box = destPopup.selectedItem?.representedObject as? DestinationBox {
-            rule.destination = box.destination
+        if let destination = destPopup.selectedItem?.representedObject as? Destination {
+            rule.destination = destination
         }
         rule.sampleURL = sampleURLField.stringValue
         rule.openInBackground = (bgCheck.state == .on)
         rule.forceNewWindow = (newWinCheck.state == .on)
-        rule.airDropOnly = (airDropCheck.state == .on)
         let orderIdx = runOrderPopup.indexOfSelectedItem
         if orderIdx >= 0 && orderIdx < RuleRunOrder.allCases.count {
             rule.runOrder = RuleRunOrder.allCases[orderIdx]
         }
-        rule.transformEnabled = (transformCheck.state == .on)
 
         onSave(rule)
         dismissSheet(save: true)

@@ -18,12 +18,11 @@ enum VaneCLI {
         switch sub {
         case "test":
             guard args.count >= 2, let url = URL(string: args[1]), url.scheme != nil else {
-                fputs("Usage: \(programName) test <url> [--source <bundleID>] [--fn] [--airdrop]\n", stderr)
+                fputs("Usage: \(programName) test <url> [--source <bundleID>] [--fn]\n", stderr)
                 exit(1)
             }
             var sourceApp: String?
             var fnPressed = false
-            var airDrop = false
             var i = 2
             while i < args.count {
                 switch args[i] {
@@ -37,12 +36,9 @@ enum VaneCLI {
                 case "--fn":
                     fnPressed = true
                     i += 1
-                case "--airdrop":
-                    airDrop = true
-                    i += 1
                 default:
                     fputs("Error: unknown flag '\(args[i])'\n", stderr)
-                    fputs("Usage: \(programName) test <url> [--source <bundleID>] [--fn] [--airdrop]\n", stderr)
+                    fputs("Usage: \(programName) test <url> [--source <bundleID>] [--fn]\n", stderr)
                     exit(1)
                 }
             }
@@ -50,14 +46,12 @@ enum VaneCLI {
             if let err = store.lastLoadError {
                 fputs("Warning: \(err)\n", stderr)
             }
-            let engine = RuleEngine()
             let ctx = RouteContext(
                 originalURL: url,
                 sourceAppBundleID: sourceApp,
-                isFnPressed: fnPressed,
-                isAirDrop: airDrop
+                isFnPressed: fnPressed
             )
-            let decision = engine.resolve(context: ctx, config: store.config)
+            let decision = RuleEngine.resolve(context: ctx, config: store.config)
             print("Original URL : \(decision.originalURL.absoluteString)")
             print("Final URL    : \(decision.finalURL.absoluteString)")
             print("Destination  : \(decision.destination.idKey)")
@@ -97,7 +91,7 @@ enum VaneCLI {
         \(programName) — Vane routing inspector
 
         Commands:
-          \(programName) test <url> [--source <bundleID>] [--fn] [--airdrop]
+          \(programName) test <url> [--source <bundleID>] [--fn]
           \(programName) clean <url>
           \(programName) config-path
         

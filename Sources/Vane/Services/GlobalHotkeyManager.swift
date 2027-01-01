@@ -26,7 +26,6 @@ public final class GlobalHotkeyManager {
     nonisolated(unsafe) private var retainedBox: Unmanaged<CallbackBox>?
     public private(set) var failedRegistrations: [Action: OSStatus] = [:]
     public var onAction: ((Action) -> Void)?
-    public var onRegistrationsChanged: (() -> Void)?
 
     public init() {
         installHandler()
@@ -68,7 +67,6 @@ public final class GlobalHotkeyManager {
         if let spec = config.openClipboardAlternative {
             register(action: .openClipboardAlternative, spec: spec)
         }
-        onRegistrationsChanged?()
     }
 
     private func unregisterAll() {

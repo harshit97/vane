@@ -76,6 +76,7 @@ public final class BrowserService {
     }
 
     private func apply(_ snapshot: DiscoverySnapshot) {
+        iconCache.removeAllObjects()
         discoveredBrowsers = snapshot.discovered
         catalog = snapshot.catalog
         installedBundleIDs = snapshot.installedBundleIDs
@@ -152,13 +153,12 @@ public final class BrowserService {
             }
         }
 
-        // Index installed built-in desktop apps too
-        var allInstalled = Set(found.map(\.bundleID))
+        // Index custom apps and installed built-in desktop apps too
+        var allInstalled = Set(found.map(\.bundleID)).union(customTuples.map(\.bundleID))
         for def in BuiltInAppsRegistry.all {
             for bid in def.candidateBundleIDs {
                 let lower = bid.lowercased()
-                if let cached = urlByBundleID[lower] {
-                    _ = cached
+                if urlByBundleID[lower] != nil {
                     allInstalled.insert(bid)
                 } else if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bid) {
                     urlByBundleID[lower] = url
@@ -195,8 +195,7 @@ public final class BrowserService {
             result.append(ShownBrowserEntry(
                 destination: item.destination,
                 visible: defaultVisible,
-                shortcutKey: nil,
-                customName: nil
+                shortcutKey: nil
             ))
         }
         return result
@@ -223,10 +222,6 @@ public final class BrowserService {
         switch destination {
         case .prompt:
             return "Prompt"
-        case .copyURL:
-            return "Copy URL"
-        case .shortcut(let name):
-            return "Shortcut: \(name)"
         case .browser, .app:
             if let item = catalogByDestination[destination] {
                 return item.displayName
@@ -261,7 +256,8 @@ public final class BrowserService {
     /// Returns a compact, cached icon (bounded NSCache, skips bitmap rasterization for SF Symbols).
     public func icon(for destination: Destination, size: CGFloat = 48, showProfileBadge: Bool = true) -> NSImage {
         autoreleasepool {
-            let key = "\(destination.idKey)@\(Int(size)):\(showProfileBadge)" as NSString
+            let appearance = NSAppearance.currentDrawing().name.rawValue
+            let key = "\(destination.idKey)@\(Int(size)):\(showProfileBadge):\(appearance)" as NSString
             if let cached = iconCache.object(forKey: key) {
                 return cached
             }
@@ -270,10 +266,6 @@ public final class BrowserService {
             switch destination {
             case .prompt:
                 rendered = Self.makeSymbolImage(name: "list.bullet", accessibility: "Prompt", size: size)
-            case .copyURL:
-                rendered = Self.makeSymbolImage(name: "doc.on.doc", accessibility: "Copy URL", size: size)
-            case .shortcut:
-                rendered = Self.makeSymbolImage(name: "square.stack.3d.up.fill", accessibility: "Shortcut", size: size)
             case .browser(let bundleID, _, _), .app(let bundleID):
                 let targetItem = catalogByDestination[destination]
                 let profile = showProfileBadge ? targetItem?.profile : nil
@@ -303,10 +295,6 @@ public final class BrowserService {
             iconCache.setObject(rendered, forKey: key)
             return rendered
         }
-    }
-
-    public func clearIconCache() {
-        iconCache.removeAllObjects()
     }
 
     private static func makeSymbolImage(name: String, accessibility: String, size: CGFloat) -> NSImage {

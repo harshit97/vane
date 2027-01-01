@@ -84,16 +84,6 @@ public final class ConfigStore: @unchecked Sendable {
         notifyReload(snapshot)
     }
 
-    public func replace(_ newConfig: VaneConfig) {
-        ioQueue.sync {
-            lock.lock()
-            _config = newConfig
-            lock.unlock()
-            saveOnIOQueue(newConfig)
-        }
-        notifyReload(newConfig)
-    }
-
     private func notifyReload(_ cfg: VaneConfig) {
         let cb = onReload
         cb?(cfg)
@@ -119,7 +109,7 @@ public final class ConfigStore: @unchecked Sendable {
             _lastLoadError = nil
             lock.unlock()
         } catch {
-            let backupName = backupCorruptConfigIfNeeded(errorDescription: error.localizedDescription)
+            let backupName = backupCorruptConfigIfNeeded()
             let message = "Failed to decode config.json (backed up to \(backupName)): \(error.localizedDescription)"
             lock.lock()
             _lastLoadError = message
@@ -128,7 +118,7 @@ public final class ConfigStore: @unchecked Sendable {
         }
     }
 
-    private func backupCorruptConfigIfNeeded(errorDescription: String) -> String {
+    private func backupCorruptConfigIfNeeded() -> String {
         let fm = FileManager.default
         let dir = configURL.deletingLastPathComponent()
         guard let rawData = try? Data(contentsOf: configURL) else {
@@ -175,17 +165,6 @@ public final class ConfigStore: @unchecked Sendable {
         } catch {
             notifyError("Failed to write config.json: \(error.localizedDescription)")
         }
-    }
-
-    public func exportJSON() throws -> Data {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
-        return try encoder.encode(config)
-    }
-
-    public func importJSON(_ data: Data) throws {
-        let decoded = try JSONDecoder().decode(VaneConfig.self, from: data)
-        replace(decoded)
     }
 
     /// Watches both parent directory (atomic renames/creates) and config.json itself

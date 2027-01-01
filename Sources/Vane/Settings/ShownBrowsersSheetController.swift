@@ -7,7 +7,6 @@ import VaneCore
 final class ShownBrowsersSheetController: NSWindowController {
     private let configStore: ConfigStore
     private let browserService: BrowserService
-    private let onDone: () -> Void
 
     private var entries: [ShownBrowserEntry] = []
     private var pendingCustomAppPaths: [String] = []
@@ -15,10 +14,9 @@ final class ShownBrowsersSheetController: NSWindowController {
     private let stackView = NSStackView()
     private let warningLabel = NSTextField(wrappingLabelWithString: "")
 
-    init(configStore: ConfigStore, browserService: BrowserService, onDone: @escaping () -> Void) {
+    init(configStore: ConfigStore, browserService: BrowserService) {
         self.configStore = configStore
         self.browserService = browserService
-        self.onDone = onDone
 
         let win = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 440, height: 420),
@@ -264,7 +262,6 @@ final class ShownBrowsersSheetController: NSWindowController {
             cfg.customAppPaths = pendingCustomAppPaths
             cfg.shownBrowsers = entries
         }
-        onDone()
         if let parent = window?.sheetParent, let win = window {
             parent.endSheet(win, returnCode: .OK)
         } else {
